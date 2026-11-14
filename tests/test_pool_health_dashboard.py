@@ -22,6 +22,7 @@ from app.store.operator import OperatorStore
 _API_PATHS = {
     "/",
     "/healthz",
+    "/ops/overview",
     "/operator/v1/accounts",
     "/operator/v1/accounts/{account_id}/daily-cap",
     "/operator/v1/accounts/{account_id}/disable",
@@ -32,6 +33,7 @@ _API_PATHS = {
     "/operator/v1/config",
     "/operator/v1/requests",
     "/operator/v1/usage",
+    "/operator/v1/usage/recent",
     "/operator/v1/overview",
     "/operator/v1/stats",
     "/operator/v1/stats/hourly",

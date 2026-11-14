@@ -84,6 +84,16 @@ class Settings(BaseSettings):
     usage_retention_days: int = Field(default=90, ge=1, le=365)
     usage_recent_max: int = Field(default=500, ge=10, le=10000)
 
+    # Per-provider circuit breaker: this many failed upstream attempts within
+    # the window open it; it stays open for breaker_open_seconds, then one
+    # probe request decides whether it closes.
+    breaker_fail_threshold: int = Field(default=5, ge=1)
+    breaker_window_seconds: int = Field(default=60, ge=1)
+    breaker_open_seconds: int = Field(default=30, ge=1)
+
+    # Per-provider cap on upstream attempts in flight at once.
+    provider_max_concurrent: int = Field(default=8, ge=1)
+
     # Session lock contention: wait up to WAIT_MS (polling every POLL_MS), then 423.
     # Near the failover deadline (2 x provider_timeout), so a turn already in
     # flight can finish before a second request on the session gets 423.

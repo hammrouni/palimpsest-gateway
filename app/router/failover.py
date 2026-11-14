@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from app.pool.models import Provider
 from app.pool.registry import KeyNotFoundError, PoolRegistry
 from app.provider.adapter import AttemptResult, CandidateGoneError, ProviderAttemptError
 from app.provider.adapter import attempt as adapter_attempt
+from app.router.breaker import ProviderBreaker
 from app.router.classify import (
     Classification,
     classify,
@@ -33,9 +35,10 @@ from app.router.learning import (
     record_failure,
     record_success,
 )
+from app.router.provider_gate import ProviderGate
 from app.router.rebuild import RebuildHook, identity_rebuild
 from app.router.retry_hint import get_quota_reset_seconds, retry_after_seconds
-from app.router.selection import select
+from app.router.selection import select, select_candidates
 from app.usage.store import track
 
 logger = logging.getLogger("palimpsest.failover")
@@ -45,6 +48,20 @@ _STREAM_ERROR_CHARS = 8000
 
 SYSTEM_OPERATOR_ID = "gateway:auth_rejected"
 """``last_modified_by`` on a key the gateway suspended after a 401/403."""
+
+
+async def _guard(coro) -> None:
+    """Run a breaker call; its failure must never change a request's outcome."""
+    try:
+        await coro
+    except Exception:
+        logger.warning("provider breaker update failed", exc_info=True)
+
+
+def _counts_against_provider(error: ProviderAttemptError, connectivity: bool) -> bool:
+    """Provider-wide trouble (unreachable, 5xx, timeout), not a per-key refusal."""
+    status = error.status_code
+    return connectivity or status is None or status >= 500
 
 
 def _pause_text(state: str, seconds: int | None) -> str:
@@ -298,6 +315,10 @@ async def execute_with_failover(
     total_deadline = start_time + settings.provider_timeout * 2
     if deadline is not None:
         total_deadline = min(total_deadline, deadline)
+    breaker = ProviderBreaker(registry.redis)
+    gate = ProviderGate(registry.redis)
+    # Providers skipped for this request: breaker open, or at their concurrency cap.
+    blocked: set[Provider] = set()
 
     while True:
         if time.monotonic() >= total_deadline:
@@ -308,9 +329,22 @@ async def execute_with_failover(
 
         candidate = None
         if len(excluded) <= max_excluded:
-            candidate = await select(
-                registry, model, excluded=frozenset(excluded), preferred_provider=preferred_provider
-            )
+            if not blocked:
+                candidate = await select(
+                    registry, model, excluded=frozenset(excluded), preferred_provider=preferred_provider
+                )
+            else:
+                candidate = next(
+                    (
+                        c
+                        for c in await select_candidates(
+                            registry, model, excluded=frozenset(excluded),
+                            preferred_provider=preferred_provider,
+                        )
+                        if c.provider not in blocked
+                    ),
+                    None,
+                )
         if candidate is None:
             pause = await _short_wait(registry, model, waited, total_deadline)
             if pause is not None:
@@ -324,6 +358,18 @@ async def execute_with_failover(
                 registry, model, "pool_exhausted", attempts, retry_count, start_time
             )
 
+        if await breaker.is_open(candidate.provider):
+            blocked.add(candidate.provider)
+            continue
+        slot = uuid.uuid4().hex
+        if not await gate.acquire(
+            candidate.provider, slot,
+            cap=settings.provider_max_concurrent,
+            ttl_seconds=settings.provider_timeout * 2,
+        ):
+            blocked.add(candidate.provider)
+            continue
+
         track(note_attempt(registry.redis, candidate.key_id))
         _notify(observer, {
             "kind": "attempt", "n": len(attempts) + 1, "key_id": candidate.key_id,
@@ -333,6 +379,7 @@ async def execute_with_failover(
         try:
             result = await adapter_attempt(registry, candidate.key_id, model, messages, **params)
         except CandidateGoneError:
+            await gate.release(candidate.provider, slot)
             excluded.add(candidate.key_id)
             attempts.append(
                 AttemptRecord(
@@ -346,8 +393,19 @@ async def execute_with_failover(
             )
             continue
 
+        except BaseException:
+            await gate.release(candidate.provider, slot)
+            raise
+
         if result.ok and params.get("stream"):
-            result = await _prime_stream(result, candidate.provider)
+            try:
+                result = await _prime_stream(result, candidate.provider)
+            except BaseException:
+                await gate.release(candidate.provider, slot)
+                raise
+        # The slot bounds attempt starts and time to first byte, not a stream's
+        # whole lifetime.
+        await gate.release(candidate.provider, slot)
 
         attempt_ms = int((time.monotonic() - attempt_started) * 1000)
         _notify(observer, {
@@ -360,6 +418,7 @@ async def execute_with_failover(
         })
 
         if result.ok:
+            await _guard(breaker.record_success(candidate.provider))
             track(record_success(registry.redis, model, candidate.key_id, needs))
             attempts.append(
                 AttemptRecord(
@@ -384,6 +443,8 @@ async def execute_with_failover(
         reason = pause_reason(result.error)
         pause_seconds: int | None = None
         connectivity = is_connectivity_error(result.error)
+        if _counts_against_provider(result.error, connectivity):
+            await _guard(breaker.record_failure(candidate.provider))
         # Teach the gateway what blocked this attempt, so other requests avoid it.
         track(record_failure(
             registry.redis, model, candidate.key_id, needs,
