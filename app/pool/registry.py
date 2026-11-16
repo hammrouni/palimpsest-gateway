@@ -440,6 +440,16 @@ class PoolRegistry:
             if name[len(prefix):] not in keep:
                 await self.redis.delete(name)
 
+    async def clear_model_pause(self, key_id: str, model: str) -> bool:
+        """Lift the pause on one model of a key. True when a pause was in place.
+
+        Used when a real request just proved the provider serves the model, so a
+        stale pause (a daily-limit guess, a cooldown that outlived its cause) does
+        not keep a working model out of rotation. The key's own state is untouched.
+        """
+        _require_valid_id(key_id)
+        return bool(await self.redis.delete(_model_state_key(key_id, model)))
+
     async def effective_state(self, key_id: str) -> KeyState:
         """The key's effective state; raises ``KeyNotFoundError`` if absent."""
         _require_valid_id(key_id)

@@ -2,9 +2,10 @@
 
 The check goes through the same adapter as live traffic (same endpoint, same
 model mapping, same timeouts), so a pass means a real request would work. It is a
-diagnostic, not traffic: nothing is settled, no usage or statistics are written,
-and no key or model state changes, even when the provider refuses. The provider
-sees one request of a few tokens.
+diagnostic, not traffic: nothing is settled and no usage or statistics are written.
+A failed test changes no state. A passing test lifts a pause on that model of that
+key, since the provider just proved it serves it. The provider sees one request of
+a few tokens.
 """
 from __future__ import annotations
 
@@ -130,6 +131,7 @@ async def probe_key(
         "reply": None,
         "tokens": None,
         "detail": None,
+        "pause_cleared": False,
     }
     started = time.monotonic()
     try:
@@ -150,12 +152,16 @@ async def probe_key(
     result["latency_ms"] = int((time.monotonic() - started) * 1000)
 
     if outcome.ok:
+        # The provider just answered this model on this key, so a pause on it is
+        # stale: lift it, or the model stays hidden from routing until the TTL ends.
+        cleared = await registry.clear_model_pause(key_id, chosen)
         result.update(
             ok=True,
             verdict="ok",
             message=_ADVICE["ok"],
             reply=_reply_text(outcome.response),
             tokens=_tokens(outcome.response),
+            pause_cleared=cleared,
         )
         return result
 
