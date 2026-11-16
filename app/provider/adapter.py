@@ -6,6 +6,7 @@ loop; LiteLLM's own retry machinery is never used.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +33,43 @@ litellm.logging = False
 litellm.suppress_debug_info = True
 
 logger = logging.getLogger("palimpsest.provider")
+
+_GEMINI_GENERATION_RE = re.compile(r"gemini-(\d+)")
+
+
+def _gemini_3_or_newer(model: str) -> bool:
+    match = _GEMINI_GENERATION_RE.search(model)
+    return bool(match and int(match.group(1)) >= 3)
+
+
+def _extend_gemini_signature_rule() -> None:
+    """Treat Gemini 4 and later like Gemini 3 when replaying tool calls.
+
+    Gemini 3+ refuses a request whose earlier function calls carry no
+    ``thought_signature``. When a conversation moved between models, the earlier
+    tool calls came from another model and have none, so litellm sends a
+    placeholder signature for them. It decides that with a ``"gemini-3" in model``
+    check, so a Gemini 4 model got no placeholder and every such request failed
+    with a 400. This widens the check to any generation from 3 up; litellm's own
+    answer is kept, so a newer litellm that already covers it is unaffected.
+    """
+    try:
+        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+            VertexGeminiConfig,
+        )
+
+        original = VertexGeminiConfig._is_gemini_3_or_newer
+    except (ImportError, AttributeError):
+        logger.warning("litellm has no gemini-3 check to extend; gemini 4+ tool history may fail")
+        return
+
+    def is_gemini_3_or_newer(model: str) -> bool:
+        return bool(original(model)) or _gemini_3_or_newer(model)
+
+    VertexGeminiConfig._is_gemini_3_or_newer = staticmethod(is_gemini_3_or_newer)
+
+
+_extend_gemini_signature_rule()
 
 _MODEL_PREFIX: dict[Provider, str] = {
     Provider.OPENAI: "openai",
