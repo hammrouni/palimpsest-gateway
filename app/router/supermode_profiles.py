@@ -61,6 +61,7 @@ _TABLE: tuple[tuple[str, int, int | None, bool, bool | None], ...] = (
     (r"gpt-4-turbo", 78, 128 * _K, True, True),
     (r"gpt-3\.5", 50, 16 * _K, False, True),
     # Google
+    (r"gemini-4(\.\d)?-hydrogen", 99, _M, True, True),
     (r"gemini-3(\.\d)?-pro", 97, _M, True, True),
     (r"gemini-3(\.\d)?-flash", 90, _M, True, True),
     (r"gemini-2\.5-pro", 94, _M, True, True),

@@ -7,15 +7,24 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from app.api.deps import get_store
+from app.audit import audit
 from app.api.operator_deps import get_current_operator
 from app.config import get_settings
 from app.pool.registry import PoolRegistry
 from app.router import supermode_stats
 from app.router.learning import Learned, Needs, learned_key_limits
 from app.router.supermode import SUPERMODE_MODEL, RankEntry, explain_ranking
+from app.router.supermode_scores import (
+    QUALITY_MAX,
+    QUALITY_MIN,
+    clear_score,
+    effective_scores,
+    set_score,
+)
 from app.store.redis_store import RedisStore
 
 router = APIRouter(prefix="/operator/v1", tags=["operator"])
@@ -85,6 +94,35 @@ async def supermode_ranking(
     }
 
 
+class ScoreBody(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    quality: int = Field(ge=QUALITY_MIN, le=QUALITY_MAX)
+
+
+@router.put("/supermode/score")
+async def supermode_set_score(body: ScoreBody, store: Store, operator: Operator) -> dict:
+    """Set a model's starting score. It applies on the next request; penalties still apply."""
+    model = body.model.strip()
+    if not model:
+        raise HTTPException(status_code=422, detail="model is empty")
+    await set_score(store.redis, model, body.quality)
+    await audit(store.redis, operator["id"], "supermode.score.set", None,
+                {"model": model, "quality": body.quality})
+    return {"model": model, "quality": body.quality}
+
+
+@router.delete("/supermode/score", status_code=204)
+async def supermode_clear_score(
+    store: Store,
+    operator: Operator,
+    model: Annotated[str, Query(min_length=1, max_length=200)],
+) -> None:
+    """Drop a score set from the dashboard; the model goes back to the table (or environment) value."""
+    if not await clear_score(store.redis, model):
+        raise HTTPException(status_code=404, detail="no score set for that model")
+    await audit(store.redis, operator["id"], "supermode.score.clear", None, {"model": model})
+
+
 @router.get("/supermode")
 async def supermode_overview(
     store: Store,
@@ -101,7 +139,7 @@ async def supermode_overview(
         "model": SUPERMODE_MODEL,
         "config": {
             "fallback_models": settings.supermode_fallback_models,
-            "quality_overrides": dict(settings.supermode_quality),
+            "quality_overrides": await effective_scores(redis),
             "master_model": settings.master_model,
             "bypassed": bool(settings.master_model),
         },

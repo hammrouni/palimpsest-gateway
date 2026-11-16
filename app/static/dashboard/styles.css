@@ -2184,6 +2184,17 @@ h4 {
   overflow-wrap: anywhere;
 }
 
+.sm-score-edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.sm-score-input {
+  width: 4.5rem;
+}
+
 /* -- live flow ---------------------------------------------------------------- */
 
 .lf-diagram {

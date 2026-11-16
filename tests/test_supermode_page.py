@@ -104,6 +104,60 @@ async def test_ranking_shows_a_paused_model_as_having_no_key_ready(client, redis
 
 
 @pytest.mark.asyncio
+async def test_a_score_set_from_the_dashboard_places_a_model_and_can_be_reset(client, redis, op):
+    await _key(redis, Provider.OPENAI, ["gpt-4o"], "o")
+    await _key(redis, Provider.GROQ, ["brand-new-model"], "g")  # unknown to the table: 40
+
+    def ranked(body):
+        return [m["model"] for m in body["models"] if m["position"]]
+
+    url = "/operator/v1/supermode/ranking"
+    assert ranked((await client.get(url, headers=op)).json()) == ["gpt-4o", "brand-new-model"]
+
+    put = await client.put(
+        "/operator/v1/supermode/score", headers=op, json={"model": "brand-new-model", "quality": 99}
+    )
+    assert put.status_code == 200
+    body = (await client.get(url, headers=op)).json()
+    assert ranked(body) == ["brand-new-model", "gpt-4o"]
+    assert body["models"][0]["override"] == 99 and body["models"][0]["score"] == 99
+    overview = (await client.get("/operator/v1/supermode", headers=op)).json()
+    assert overview["config"]["quality_overrides"] == {"brand-new-model": 99}
+
+    gone = await client.delete(
+        "/operator/v1/supermode/score?model=brand-new-model", headers=op
+    )
+    assert gone.status_code == 204
+    assert ranked((await client.get(url, headers=op)).json()) == ["gpt-4o", "brand-new-model"]
+    missing = await client.delete("/operator/v1/supermode/score?model=brand-new-model", headers=op)
+    assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_dashboard_score_beats_the_environment_and_is_validated(client, redis, op, monkeypatch):
+    monkeypatch.setattr(get_settings(), "supermode_quality", {"gpt-4o": 10})
+    await _key(redis, Provider.OPENAI, ["gpt-4o"], "o")
+    await client.put("/operator/v1/supermode/score", headers=op, json={"model": "gpt-4o", "quality": 77})
+
+    row = (await client.get("/operator/v1/supermode/ranking", headers=op)).json()["models"][0]
+    assert row["override"] == 77
+
+    for bad in ({"model": "gpt-4o", "quality": 101}, {"model": "gpt-4o", "quality": -1}, {"model": "", "quality": 5}):
+        assert (await client.put("/operator/v1/supermode/score", headers=op, json=bad)).status_code == 422
+    assert (await client.put("/operator/v1/supermode/score", json={"model": "x", "quality": 5})).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_a_failing_pinned_model_still_loses_points(client, redis, op):
+    await _key(redis, Provider.OPENAI, ["gpt-4o"], "o")
+    await client.put("/operator/v1/supermode/score", headers=op, json={"model": "gpt-4o", "quality": 99})
+    await redis.hset("pgw:learn:model:gpt-4o", mapping={"ok": 0, "fail": 20})
+
+    row = (await client.get("/operator/v1/supermode/ranking", headers=op)).json()["models"][0]
+    assert row["override"] == 99 and row["penalty"] > 0 and row["score"] < 99
+
+
+@pytest.mark.asyncio
 async def test_a_served_request_is_counted_and_listed(client, redis, op, monkeypatch):
     await _key(redis, Provider.OPENAI, ["gpt-4o", "gpt-4o-mini"], "o")
 

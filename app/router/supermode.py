@@ -18,8 +18,9 @@ Quality, context window and capabilities come from a built-in table matched on
 the model id (``app.router.supermode_profiles``), corrected by what traffic has
 taught the gateway (``app.router.learning``): a learned context window, vision
 or tool support, and a quality penalty for models that fail often or were just
-throttled. ``supermode_quality`` (``SUPERMODE_QUALITY`` in the environment)
-overrides the score of any model.
+throttled. A score set from the dashboard (``app.router.supermode_scores``), or
+``supermode_quality`` (``SUPERMODE_QUALITY`` in the environment), overrides the
+starting score of any model; the dashboard wins, and the penalty still applies.
 No provider is called to rank: the choice is made from what the gateway knows,
 so it costs no latency and no quota.
 """
@@ -35,6 +36,7 @@ from app.pool.registry import PoolRegistry
 from app.router.learning import Learned, Needs, learned_many, needs_from
 from app.router.selection import select_candidates
 from app.router.supermode_profiles import ModelProfile, profile_for
+from app.router.supermode_scores import effective_scores
 from app.schemas.chat import ChatCompletionRequest
 
 SUPERMODE_MODEL = "palimpsest/supermode"
@@ -85,8 +87,7 @@ def _fits(profile: ModelProfile, needs: Needs) -> bool:
     return profile.context is None or needs.tokens <= profile.context
 
 
-def _quality(model: str, profile: ModelProfile) -> int:
-    overrides = get_settings().supermode_quality
+def _quality(model: str, profile: ModelProfile, overrides: dict[str, int]) -> int:
     return overrides.get(model, profile.quality)
 
 
@@ -121,12 +122,13 @@ async def rank_models(
         if model not in exclude
     }
     learned = await learned_many(registry.redis, sorted(served))
+    overrides = await effective_scores(registry.redis)
     contenders = []
     for model in served:
         facts = learned[model]
         profile = _with_learned(_profile_of(model), facts)
         if _fits(profile, needs):
-            contenders.append((_quality(model, profile) - facts.penalty(), model))
+            contenders.append((_quality(model, profile, overrides) - facts.penalty(), model))
     contenders.sort(key=lambda item: (-item[0], item[1]))
 
     ranked: list[str] = []
@@ -179,7 +181,7 @@ async def explain_ranking(registry: PoolRegistry, needs: Needs) -> list[RankEntr
         for model in serving[record.id]:
             providers.setdefault(model, set()).add(record.provider.value)
     learned = await learned_many(registry.redis, sorted(providers))
-    overrides = get_settings().supermode_quality
+    overrides = await effective_scores(registry.redis)
 
     entries: list[RankEntry] = []
     for model in sorted(providers):
