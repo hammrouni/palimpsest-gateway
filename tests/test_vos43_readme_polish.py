@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 README = (ROOT / "README.md").read_text(encoding="utf-8")
+USER_GUIDE = (ROOT / "docs" / "USER_GUIDE.md").read_text(encoding="utf-8")
 PYPROJECT_TEXT = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 PYPROJECT = tomllib.loads(PYPROJECT_TEXT)
 
@@ -42,9 +43,10 @@ def test_readme_banner_lists_all_7_providers():
 def test_readme_provider_table_and_config_row_list_all_7():
     for p in PROVIDERS:
         assert f"`{p}`" in README, p
-    assert "PALIMPSEST_PROVIDER_NAME" in README
+    # the settings reference lives in the user guide, not the README
+    assert "PALIMPSEST_PROVIDER_NAME" in USER_GUIDE
     # config row explicitly names all 7
-    m = re.search(r"PALIMPSEST_PROVIDER_NAME.*?mistral.*?groq.*?custom", README, re.DOTALL)
+    m = re.search(r"PALIMPSEST_PROVIDER_NAME.*?mistral.*?groq.*?custom", USER_GUIDE, re.DOTALL)
     assert m, "config row missing mistral/groq/custom"
 
 
@@ -57,7 +59,7 @@ def test_readme_documents_base_url_overrides():
 def test_readme_has_badges_quickstart_config_security_and_provider_example():
     assert README.count("![") >= 5  # badges
     assert "## Quick start" in README
-    assert "## Configuration" in README
+    assert "## Configuration reference" in USER_GUIDE
     assert "## Security notes" in README
     # one provider example (openai client snippet)
     assert 'client = OpenAI(' in README or 'OpenAI(base_url' in README

@@ -145,7 +145,7 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PALIMPSEST_PROVIDER_API_KEY` | *(empty)* | Single-key shortcut. On startup it is added to the pool (encrypted, idempotently) for `PROVIDER_NAME` serving `PROVIDER_MODEL`. Add further keys through the pool API. |
-| `PALIMPSEST_PROVIDER_NAME` | `openai` | Provider of the env key: `openai`, `anthropic`, `google`, `openrouter`, `mistral`, `groq` or `custom`. An invalid value is logged and the key is not added. |
+| `PALIMPSEST_PROVIDER_NAME` | `openai` | Provider of the env key: `openai`, `anthropic`, `google`, `openrouter`, `mistral`, `groq`, `zai`, `xai`, `github` or `custom`. An invalid value is logged and the key is not added. |
 | `PALIMPSEST_PROVIDER_MODEL` | `gpt-4o-mini` | Model the env key serves. Clients must request this exact string. |
 | `PALIMPSEST_PROVIDER_TIMEOUT` | `60.0` | Timeout in seconds for each provider attempt. |
 | `PALIMPSEST_OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Base URL for the OpenRouter adapter. |

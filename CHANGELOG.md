@@ -12,6 +12,17 @@ drift. The running version is shown in the dashboard's **System** section and in
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-11-20
+
+### Changed
+- README rewritten as a product page: the problem, a one-line migration and dashboard
+  screenshots (made from demo data). Setup steps, the API reference and make targets moved
+  to `docs/GETTING_STARTED.md`, `docs/API.md` and `docs/DEVELOPMENT.md`; the settings
+  reference stays in the User Guide.
+- "How a request flows" shows model choice, supermode, the provider breaker and
+  concurrency gate, and the supermode fallback.
+- User Guide lists every provider name accepted by `PALIMPSEST_PROVIDER_NAME`.
+
 ## [1.3.0] - 2026-11-20
 
 ### Added
@@ -37,7 +48,7 @@ drift. The running version is shown in the dashboard's **System** section and in
   It applies on the next request, needs no restart, beats `PALIMPSEST_SUPERMODE_QUALITY`
   for the same model, and is audited. Failure, throttle and refusal penalties still apply
   on top, so a pinned model that starts failing sinks by itself.
-- README screenshots of the dashboard, made from demo data.
+- README rewritten as a product page, with dashboard screenshots made from demo data.
 
 ### Changed
 - A passing key test now lifts a stale pause on the tested model of that key, since the
