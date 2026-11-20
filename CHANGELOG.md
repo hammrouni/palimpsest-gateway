@@ -37,7 +37,7 @@ drift. The running version is shown in the dashboard's **System** section and in
   It applies on the next request, needs no restart, beats `PALIMPSEST_SUPERMODE_QUALITY`
   for the same model, and is audited. Failure, throttle and refusal penalties still apply
   on top, so a pinned model that starts failing sinks by itself.
-- README screenshots of the dashboard, made from demo data.
+- README rewritten as a product page, with dashboard screenshots made from demo data.
 
 ### Changed
 - A passing key test now lifts a stale pause on the tested model of that key, since the

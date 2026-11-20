@@ -18,72 +18,87 @@ Pool OpenAI, Anthropic, Gemini, OpenRouter, Mistral, Groq, Z.ai, xAI, GitHub Mod
 [![Self-hosted](https://img.shields.io/badge/self--hosted-yes-2B8AE6)](#quick-start)
 
 [Quick start](#quick-start) ·
-[How it works](#how-a-request-flows) ·
+[Why](#why-palimpsest-gateway) ·
 [Features](#features) ·
-[Dashboard](#operator-dashboard) ·
+[Dashboard](#see-it-in-action) ·
+[How it works](#how-a-request-flows) ·
 [User Guide](docs/USER_GUIDE.md) ·
 [API reference](#api-reference)
+
+<br>
+
+<img src="docs/screenshots/overview-dark.png" alt="The Palimpsest Gateway operator dashboard, dark theme, showing requests, success rate, latency, tokens, cost and pool health" width="920">
+
+<sub>The operator dashboard, shown with demo data.</sub>
 
 </div>
 
 ---
 
-**A self-hosted, OpenAI-compatible endpoint in front of the LLM provider keys you own.** Your apps talk to Palimpsest Gateway exactly as they would talk to OpenAI. Behind it, the gateway spreads requests over a pool of keys (OpenAI, Anthropic, Google Gemini, OpenRouter), moves on to another key when one hits its limit or fails, and keeps each user's conversation going across the switch.
+## Why Palimpsest Gateway
 
-It works the same whether your keys are paid, free-tier, or a mix. See [Using paid and free keys](#using-paid-and-free-keys).
+You have API keys from several LLM providers, some paid, some free-tier. Each one has a rate limit, a quota or a bad day. Today every app of yours handles that on its own, and every app holds your raw keys.
 
-## What problem it solves
+Palimpsest Gateway is one self-hosted endpoint that speaks the OpenAI API. Point your apps at it and it takes care of the rest: it spreads requests across your keys, moves on to the next key when one runs out, and keeps each conversation going while it does.
 
-Provider keys run out: a per-minute rate limit, a daily or monthly quota, a spending cap, an outage. Without a gateway, every app has to handle that itself: catch the `429`, pick another key, re-send the conversation. And every app needs the raw provider keys.
+| | |
+| :--- | :--- |
+| **Your apps never see a provider key** | Apps get one URL and their own gateway key. Provider keys stay inside, encrypted at rest, and are never shown again. |
+| **A dead key does not mean a failed request** | Rate limit, empty quota, outage or a refused key: the request moves to the next suitable key inside the same API call. |
+| **Conversations survive the switch** | The gateway remembers each session, so the next provider gets the context and the user notices nothing. |
+| **You see everything** | Live traffic, key health, per-user usage, latency, cost against your own prices, alerts and an audit trail. |
 
-Palimpsest Gateway does that once, centrally:
+### Change one line
 
-- **Your apps get one URL and their own gateway API keys.** Provider keys stay inside the gateway, encrypted at rest, and are never shown again after they are added.
-- **When a key fails, the request moves on.** A rate-limited key rests briefly, a key that reached its cap waits for its reset, a key the provider refuses is suspended, and the request is retried on the next suitable key within the same API call.
-- **The conversation survives the switch.** The gateway stores each user's recent turns, so the replacement provider receives the context.
-- **You can see and control everything.** The dashboard shows key health, usage, failovers, users, latency, cost against prices you enter, alerts, and an audit trail.
+```python
+from openai import OpenAI
 
-## How a request flows
-
-```mermaid
-flowchart LR
-    A["Your app<br/>(any OpenAI client)"] -->|"POST /v1/chat/completions<br/>user API key"| G["Palimpsest Gateway"]
-    G --> Q{"Within the user's<br/>daily cap?"}
-    Q -->|no| R["429 to the app"]
-    Q -->|yes| S["Load the session's<br/>recent history"]
-    S --> K["Pick a key that serves<br/>the model"]
-    K --> P["Call the provider"]
-    P -->|answer| OK["Save the turn, meter the key,<br/>return the answer"]
-    P -->|"rate limit / outage /<br/>bad key"| F["Rest, exhaust or suspend<br/>that key"]
-    F -->|"retries left"| K
-    F -->|"no key left"| X["429 pool_exhausted<br/>with a Retry-After hint"]
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="pgw_live_...")  # that is the whole migration
+reply = client.chat.completions.create(
+    model="palimpsest/supermode",  # or any model one of your keys serves
+    messages=[{"role": "user", "content": "Hello"}],
+)
 ```
 
-1. **Authenticate.** The app sends its own gateway API key (`pgw_live_...`), never a provider key.
-2. **Admit.** The user's daily request cap and the pool's remaining capacity are checked.
-3. **Load context.** With an `X-Session-ID`, the gateway adds the session's stored history, so the app only needs to send the new message.
-4. **Choose a key.** Among the keys that serve the requested model and are not resting, suspended or out of quota, see [How keys are chosen](#how-keys-are-chosen).
-5. **Fail over if needed.** A failed attempt changes that key's state and the request is retried on the next key, up to a fixed retry budget. The next provider gets the system prompt, the last few turns and the current message.
-6. **Answer and record.** The reply goes back in the OpenAI format (streaming or not), the turn is saved, and the key's usage is counted once.
+Works with any OpenAI client, streaming and tool calls included.
 
-## Key terms
+## See it in action
 
-| Term | Meaning |
-| :--- | :--- |
-| **Pool key** | A provider API key added by the operator, with the model names it serves and optional request cap, token budget and reset schedule. |
-| **User account** | A consumer of the gateway (an app, a team, a person) with its own `pgw_live_...` API keys and an optional daily request cap. |
-| **Session** | One conversation. History is stored per account, so no account can read another's. |
-| **Operator** | You, the administrator. An operator key (`pgw_opk_...`) opens the dashboard and the operator API. |
-| **Failover** | Retrying a request on another pool key after a failure, with the conversation context carried over. |
+### Supermode: ask for the best, get the best that is available
 
-## What it is not
+Request the model `palimpsest/supermode` and the gateway picks the strongest model your pool can serve right now, across every provider and key. It skips models that cannot take the request (too long, images, tools) or have no key ready, and if the pick fails the next best takes over. Disagree with a score? Set a model's starting score from the dashboard, with no restart.
 
-- **Not a model host.** It runs no models; it forwards requests to providers.
-- **Not a way around provider rules.** It does not create accounts, hide who you are from a provider, or lift any provider limit. It only uses the keys you give it, within the limits those keys have. See [Using it responsibly](#using-it-responsibly).
-- **Not a guarantee of capacity.** If every key is out of quota the client gets a `503`. Free tiers can be small, and a provider can change or withdraw them at any time.
-- **Not internet-ready on its own.** It has no TLS and no IP rate limiting. Put a reverse proxy in front before exposing it.
+![Supermode ranking: every model the pool can serve, with score, context window, capabilities and capacity left](docs/screenshots/supermode-ranking.png)
+
+### Live Flow: watch requests move
+
+One dot per request, travelling from the client through the gateway to a provider and model and back. See retries and moves to another key as they happen, with a history of every call and the keys and models it tried.
+
+![Live Flow: clients on the left, the gateway in the middle, providers and models on the right](docs/screenshots/live.png)
+
+### Pool Keys and Utilization: know what every key can still do
+
+Add keys from any provider, test them with one real request, keep only the models an account can really use, and see each key's cap, state and next reset. When something is paused, the dashboard says why and when it comes back.
+
+![Pool Keys: every provider key with its models, state and actions](docs/screenshots/pool-keys.png)
+
+![Utilization and Failover: per-key use of its cap and the failover record](docs/screenshots/utilization-failover.png)
+
+### Costs: spend against prices you set
+
+Enter your own per-model prices and an optional monthly budget; the gateway shows spend by day, model and user, month to date and where you are heading. Nothing is bundled, so a price never goes stale without you knowing.
+
+![Costs: spend per day, month to date, projection and budget, by model](docs/screenshots/costs.png)
+
+### Performance: latency, errors and failovers
+
+Latency percentiles, error causes, throttling, and how many requests were saved by a failover.
+
+![Performance: latency percentiles and distribution, error rate, throttled requests, served after failover](docs/screenshots/performance.png)
 
 ## Features
+
+Everything below is built in. Nothing needs a plugin, a sidecar or a SaaS account.
 
 - **Drop-in OpenAI API**: `/v1/chat/completions` (streaming and non-streaming, tool calls), `/v1/models`.
 - **Multi-provider key pool**: OpenAI, Anthropic, Google Gemini, OpenRouter, Mistral, Groq, Z.ai, xAI, GitHub Models and custom OpenAI-compatible keys, each with optional request cap, token budget, reset schedule and a label.
@@ -106,52 +121,40 @@ flowchart LR
 - **Audit trail and exports**: operator actions are recorded without key material; usage, requests and audit export as CSV.
 - **Observability**: one structured JSON log line per request, a Prometheus `/operator/v1/metrics` endpoint, and an ops view (`/ops/overview`, `/metrics`) with provider and breaker state.
 
-### Supported providers
 
-| `provider_name` | Provider | Key type | Notes |
-| :--- | :--- | :--- | :--- |
-| `openai` | OpenAI | `sk-...` | Requests routed as `openai/<model>`. |
-| `anthropic` | Anthropic | `sk-ant-...` | Requests routed as `anthropic/<model>`. |
-| `google` | Google Gemini | Gemini API key | Requests routed as `gemini/<model>`. |
-| `openrouter` | OpenRouter | `sk-or-...` | Requests routed as `openrouter/<model>`; the dashboard can show the provider's view of remaining free requests, and the limit sync can correct a key's cap and used count. |
-| `mistral` | Mistral | Mistral API key | Requests routed as `mistral/<model>`. Base URL override: `PALIMPSEST_MISTRAL_BASE_URL`. |
-| `groq` | Groq | `gsk_...` | Requests routed as `groq/<model>`. Base URL override: `PALIMPSEST_GROQ_BASE_URL`. |
-| `zai` | Z.ai (GLM) | Z.ai API key | Requests routed as `zai/<model>`. Set a key's `base_url` to `https://api.z.ai/api/coding/paas/v4` for the GLM coding plan. Base URL override: `PALIMPSEST_ZAI_BASE_URL`. |
-| `xai` | xAI (Grok) | xAI API key (`xai-...`) | Requests routed as `xai/<model>`. Served from `https://api.x.ai/v1`. Base URL override: `PALIMPSEST_XAI_BASE_URL`. |
-| `github` | GitHub Models | GitHub token with `models` access | Requests routed as `github/<model>`, models named like `openai/gpt-4.1`; served from `https://models.github.ai/inference`. Base URL override: `PALIMPSEST_GITHUB_BASE_URL`. |
-| `custom` | Any OpenAI-compatible endpoint | The endpoint's key | Each key sets its own `base_url` (the dashboard asks for it); `PALIMPSEST_CUSTOM_BASE_URL` is only the default for keys that set none. |
+## How a request flows
 
-Every OpenAI-compatible provider (all but Anthropic, Google and OpenRouter) takes an optional per-key `base_url`, so one gateway can pool several endpoints of the same kind (a local Ollama and a hosted vLLM, say). The provider key is sent to that URL, so it must be `http(s)://host[:port][/path]`; credentials in the URL, query strings and cloud metadata addresses are refused.
-
-
-## Supermode
-
-Ask for the model `palimpsest/supermode` and the gateway chooses the model for you, so a client needs no model list and no idea which provider has quota left.
-
-```bash
-curl http://localhost:8000/v1/chat/completions \
-  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
-  -d '{"model": "palimpsest/supermode", "messages": [{"role": "user", "content": "Hello"}]}'
+```mermaid
+flowchart LR
+    A["Your app<br/>(any OpenAI client)"] -->|"POST /v1/chat/completions<br/>user API key"| G["Palimpsest Gateway"]
+    G --> Q{"Within the user's<br/>daily cap?"}
+    Q -->|no| R["429 to the app"]
+    Q -->|yes| S["Load the session's<br/>recent history"]
+    S --> K["Pick a key that serves<br/>the model"]
+    K --> P["Call the provider"]
+    P -->|answer| OK["Save the turn, meter the key,<br/>return the answer"]
+    P -->|"rate limit / outage /<br/>bad key"| F["Rest, exhaust or suspend<br/>that key"]
+    F -->|"retries left"| K
+    F -->|"no key left"| X["429 pool_exhausted<br/>with a Retry-After hint"]
 ```
 
-For each request the gateway estimates its size and whether it carries images or tools, drops every model that cannot take it or has no key ready, and ranks the rest by quality, then by capacity left. If the chosen model fails, the next best, ranked again from the live pool, takes over, up to `PALIMPSEST_SUPERMODE_FALLBACK_MODELS` more (default 2), all inside one deadline. The model that answered is in the response `model` field and the `X-Palimpsest-Model` header. Quality, context window and capabilities start from a built-in table and are corrected by what the gateway learns; `PALIMPSEST_SUPERMODE_QUALITY` and `PALIMPSEST_SUPERMODE_PROFILES` let you set them yourself. The dashboard's **Supermode** page shows the live ranking, what was picked and why, and where requests went. Details in the [User Guide](docs/USER_GUIDE.md#supermode).
 
-## Provider protection
+## Key terms
 
-Two guards sit in front of every upstream call, so one struggling provider cannot drag the rest down. Neither spends a retry: a skipped provider just means the next key is tried.
-
-- **Circuit breaker.** When `PALIMPSEST_BREAKER_FAIL_THRESHOLD` provider-wide failures (5xx, timeouts, unreachable) land within `PALIMPSEST_BREAKER_WINDOW_SECONDS`, the provider opens and is skipped for `PALIMPSEST_BREAKER_OPEN_SECONDS`. Then one probe request decides whether it closes. A key the provider refuses (401, 429) is a key problem, not an outage, and never counts. If Redis cannot be read the breaker lets the call through and writes a `breaker_fail_open` audit entry.
-- **Concurrency gate.** At most `PALIMPSEST_PROVIDER_MAX_CONCURRENT` attempts are in flight per provider. A slot covers the attempt and the wait for the first byte, not a whole stream, and a slot leaked by a crash expires by itself.
-
-`GET /ops/overview` shows each provider's key states, in-flight count and breaker state; `GET /metrics` exposes the same as Prometheus gauges.
-
-## Two ways in
-
-| If you want to… | Start here |
+| Term | Meaning |
 | :--- | :--- |
-| **Run it.** Point an app at it, or explore the dashboard. No code. | [Quick start](#quick-start) below. |
-| **Change it.** Add an endpoint, debug a failure, send a PR. | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). |
-| **Configure or operate it.** Every setting, every error code, backup and scaling. | [docs/USER_GUIDE.md](docs/USER_GUIDE.md). |
+| **Pool key** | A provider API key added by the operator, with the model names it serves and optional request cap, token budget and reset schedule. |
+| **User account** | A consumer of the gateway (an app, a team, a person) with its own `pgw_live_...` API keys and an optional daily request cap. |
+| **Session** | One conversation. History is stored per account, so no account can read another's. |
+| **Operator** | You, the administrator. An operator key (`pgw_opk_...`) opens the dashboard and the operator API. |
+| **Failover** | Retrying a request on another pool key after a failure, with the conversation context carried over. |
+
+## What it is not
+
+- **Not a model host.** It runs no models; it forwards requests to providers.
+- **Not a way around provider rules.** It does not create accounts, hide who you are from a provider, or lift any provider limit. It only uses the keys you give it, within the limits those keys have. See [Using it responsibly](#using-it-responsibly).
+- **Not a guarantee of capacity.** If every key is out of quota the client gets a `503`. Free tiers can be small, and a provider can change or withdraw them at any time.
+- **Not internet-ready on its own.** It has no TLS and no IP rate limiting. Put a reverse proxy in front before exposing it.
 
 ## Quick start
 
@@ -284,6 +287,44 @@ To work without containers instead, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 | Chat returns `503` | No pool key can serve that model: check the model name, and the key's state in **Pool Keys** (a key the provider refused is suspended automatically). |
 | Chat requests fail but the dashboard works | No provider key in the pool. Set `PALIMPSEST_PROVIDER_API_KEY` in `.env`, or add a pool key through the Operator API. Everything else works without one. |
 | Dashboard loads but sign-in fails | You need the operator key, not a user key: `docker compose exec app cat /app/.secrets/operator_key`. |
+
+## Supported providers
+
+| `provider_name` | Provider | Key type | Notes |
+| :--- | :--- | :--- | :--- |
+| `openai` | OpenAI | `sk-...` | Requests routed as `openai/<model>`. |
+| `anthropic` | Anthropic | `sk-ant-...` | Requests routed as `anthropic/<model>`. |
+| `google` | Google Gemini | Gemini API key | Requests routed as `gemini/<model>`. |
+| `openrouter` | OpenRouter | `sk-or-...` | Requests routed as `openrouter/<model>`; the dashboard can show the provider's view of remaining free requests, and the limit sync can correct a key's cap and used count. |
+| `mistral` | Mistral | Mistral API key | Requests routed as `mistral/<model>`. Base URL override: `PALIMPSEST_MISTRAL_BASE_URL`. |
+| `groq` | Groq | `gsk_...` | Requests routed as `groq/<model>`. Base URL override: `PALIMPSEST_GROQ_BASE_URL`. |
+| `zai` | Z.ai (GLM) | Z.ai API key | Requests routed as `zai/<model>`. Set a key's `base_url` to `https://api.z.ai/api/coding/paas/v4` for the GLM coding plan. Base URL override: `PALIMPSEST_ZAI_BASE_URL`. |
+| `xai` | xAI (Grok) | xAI API key (`xai-...`) | Requests routed as `xai/<model>`. Served from `https://api.x.ai/v1`. Base URL override: `PALIMPSEST_XAI_BASE_URL`. |
+| `github` | GitHub Models | GitHub token with `models` access | Requests routed as `github/<model>`, models named like `openai/gpt-4.1`; served from `https://models.github.ai/inference`. Base URL override: `PALIMPSEST_GITHUB_BASE_URL`. |
+| `custom` | Any OpenAI-compatible endpoint | The endpoint's key | Each key sets its own `base_url` (the dashboard asks for it); `PALIMPSEST_CUSTOM_BASE_URL` is only the default for keys that set none. |
+
+Every OpenAI-compatible provider (all but Anthropic, Google and OpenRouter) takes an optional per-key `base_url`, so one gateway can pool several endpoints of the same kind (a local Ollama and a hosted vLLM, say). The provider key is sent to that URL, so it must be `http(s)://host[:port][/path]`; credentials in the URL, query strings and cloud metadata addresses are refused.
+
+## Supermode
+
+Ask for the model `palimpsest/supermode` and the gateway chooses the model for you, so a client needs no model list and no idea which provider has quota left.
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"model": "palimpsest/supermode", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+For each request the gateway estimates its size and whether it carries images or tools, drops every model that cannot take it or has no key ready, and ranks the rest by quality, then by capacity left. If the chosen model fails, the next best, ranked again from the live pool, takes over, up to `PALIMPSEST_SUPERMODE_FALLBACK_MODELS` more (default 2), all inside one deadline. The model that answered is in the response `model` field and the `X-Palimpsest-Model` header. Quality, context window and capabilities start from a built-in table and are corrected by what the gateway learns; `PALIMPSEST_SUPERMODE_QUALITY` and `PALIMPSEST_SUPERMODE_PROFILES` let you set them yourself. The dashboard's **Supermode** page shows the live ranking, what was picked and why, and where requests went. Details in the [User Guide](docs/USER_GUIDE.md#supermode).
+
+## Provider protection
+
+Two guards sit in front of every upstream call, so one struggling provider cannot drag the rest down. Neither spends a retry: a skipped provider just means the next key is tried.
+
+- **Circuit breaker.** When `PALIMPSEST_BREAKER_FAIL_THRESHOLD` provider-wide failures (5xx, timeouts, unreachable) land within `PALIMPSEST_BREAKER_WINDOW_SECONDS`, the provider opens and is skipped for `PALIMPSEST_BREAKER_OPEN_SECONDS`. Then one probe request decides whether it closes. A key the provider refuses (401, 429) is a key problem, not an outage, and never counts. If Redis cannot be read the breaker lets the call through and writes a `breaker_fail_open` audit entry.
+- **Concurrency gate.** At most `PALIMPSEST_PROVIDER_MAX_CONCURRENT` attempts are in flight per provider. A slot covers the attempt and the wait for the first byte, not a whole stream, and a slot leaked by a crash expires by itself.
+
+`GET /ops/overview` shows each provider's key states, in-flight count and breaker state; `GET /metrics` exposes the same as Prometheus gauges.
 
 ## Using paid and free keys
 
@@ -443,30 +484,6 @@ Send `X-Session-ID` on every request in a conversation. Omit it and the gateway 
 ## Operator dashboard
 
 `/dashboard/` is a static single-page app served by the same process. It has no auth of its own: it holds your operator key in `sessionStorage` and sends it as a bearer token, which the operator API authenticates as it does for any client. It is served under a strict Content-Security-Policy with framing disabled, and assets are sent `no-cache` so a redeployed bundle is picked up immediately.
-
-### Screenshots
-
-The screenshots below use demo data: invented keys, users and traffic, never a real deployment.
-
-**Overview**: requests, success rate, latency, tokens, active users and pool state against the previous period.
-
-![Overview](docs/screenshots/overview.png)
-
-**Live Flow**: one dot per request travelling from a client through the gateway to a provider and model and back.
-
-![Live Flow](docs/screenshots/live.png)
-
-**Supermode**: the live ranking of every model the pool can serve, with each model's score, context window, capabilities, keys ready and a **Start score** you can set.
-
-![Supermode ranking](docs/screenshots/supermode-ranking.png)
-
-**Pool Keys**: every provider key with its models and state, and the Test, Limits, Edit and Suspend actions.
-
-![Pool Keys](docs/screenshots/pool-keys.png)
-
-**Utilization & Failover**: per-key use of its cap, which models are paused and the failover record.
-
-![Utilization and Failover](docs/screenshots/utilization-failover.png)
 
 Sections: **Overview**, **Live Flow**, **Supermode**, **Pool Keys**, **Utilization & Failover**, **Users**, **Usage**, **Sessions**, **Requests**, **Performance**, **Costs**, **Alerts**, **Audit & Export**, **System** and **Configuration**. Message content is never shown. See the [User Guide](docs/USER_GUIDE.md#operator-dashboard) for what each one does.
 
