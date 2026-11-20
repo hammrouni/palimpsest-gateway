@@ -127,14 +127,18 @@ Everything below is built in. Nothing needs a plugin, a sidecar or a SaaS accoun
 ```mermaid
 flowchart LR
     A["Your app<br/>(any OpenAI client)"] -->|"POST /v1/chat/completions<br/>user API key"| G["Palimpsest Gateway"]
-    G --> Q{"Within the user's<br/>daily cap?"}
+    G --> Q{"Within the user's daily cap<br/>and the pool's low-water mark?"}
     Q -->|no| R["429 to the app"]
     Q -->|yes| S["Load the session's<br/>recent history"]
-    S --> K["Pick a key that serves<br/>the model"]
-    K --> P["Call the provider"]
-    P -->|answer| OK["Save the turn, meter the key,<br/>return the answer"]
-    P -->|"rate limit / outage /<br/>bad key"| F["Rest, exhaust or suspend<br/>that key"]
+    S --> M["Choose the model: as asked,<br/>the master model, or the best<br/>one for palimpsest/supermode"]
+    M --> K["Pick a key that serves it"]
+    K --> B{"Provider's breaker closed<br/>and under its concurrency cap?"}
+    B -->|"no: skip that provider"| K
+    B -->|yes| P["Call the provider"]
+    P -->|answer| OK["Save the turn, meter the key,<br/>learn from the answer,<br/>return it"]
+    P -->|"rate limit / outage /<br/>bad key"| F["Rest, exhaust or suspend<br/>that key or model"]
     F -->|"retries left"| K
+    F -->|"supermode: every key of the<br/>model is spent"| M
     F -->|"no key left"| X["429 pool_exhausted<br/>with a Retry-After hint"]
 ```
 
@@ -321,22 +325,6 @@ uv run uvicorn app.main:app --reload
 ```
 
 Generate the master key with: `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())`
-
-### Layout
-
-| Path | Purpose |
-| :--- | :--- |
-| `app/api/` | HTTP layer: user routes, operator routes, dashboard mount, error envelopes. |
-| `app/pool/` | Provider key pool: registry, per-key state, quota reading. |
-| `app/router/` | Quota-aware selection, error classification, bounded failover. |
-| `app/session/` | Per-user session store and the per-turn lock. |
-| `app/context/` | Failover context reconstruction - the verbatim window handed to a replacement provider. |
-| `app/settlement/` | Single settlement point: admission, metering, quota reads. |
-| `app/usage/` | Token counters, hourly and daily statistics, operator-set prices. |
-| `app/alerts.py`, `app/audit.py` | Alert rules and webhook delivery; the operator audit trail. |
-| `app/static/dashboard/` | Operator dashboard bundle (vanilla HTML/JS/CSS). |
-| `docker/entrypoint.sh` | Generates and persists the master and operator keys, then drops privileges. |
-| `logos/` | Brand assets and every icon and logo size made from them. |
 
 ## Security notes
 

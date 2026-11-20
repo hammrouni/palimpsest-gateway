@@ -98,7 +98,7 @@ app/
   api/               HTTP layer: user routes, operator routes, dashboard mount
   pool/              provider key pool: registry, per-key state, quotas
   provider/adapter.py the ONLY place that talks to a provider (litellm)
-  router/            selection, error classification, bounded failover
+  router/            selection, error classification, bounded failover, supermode, circuit breaker and concurrency gate
   context/rebuild.py failover context: the verbatim window handed to a replacement
   session/           per-user history store and the per-turn lock
   settlement/        the single settlement point — admission, metering, quota reads
