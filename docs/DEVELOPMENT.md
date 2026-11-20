@@ -23,6 +23,25 @@ Your working tree is bind-mounted into the container and uvicorn reloads on save
 
 Other useful targets: `make test`, `make lint`, `make logs`, `make shell`.
 
+### Make targets
+
+`make help` lists them all. Every target is a thin wrapper over plain `docker compose`.
+
+| Command | Equivalent |
+| :--- | :--- |
+| `make up` | `docker compose up -d --wait --build` |
+| `make dev` | Hot reload against your working tree |
+| `make test` / `make lint` | Tests and ruff inside the dev container |
+| `make logs` | Tail application logs |
+| `make shell` | Shell inside the app container |
+| `make ps` | Show container status |
+| `make restart` | Restart the app container |
+| `make redis-cli` | Open redis-cli against the running Redis |
+| `make down` | Stop containers, keep data |
+| `make clean` | **Destructive** - also deletes the data volumes and the master key |
+| `make rotate-secrets` | **Destructive** - generate a fresh master key and operator key |
+| `make help` | List every target with its description |
+
 ### On the host
 
 Nothing generates the master key for you here, so make one and keep it safe:

@@ -14,7 +14,7 @@ Pool OpenAI, Anthropic, Gemini, OpenRouter, Mistral, Groq, Z.ai, xAI, GitHub Mod
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white)](https://redis.io)
 [![Docker Compose](https://img.shields.io/badge/docker-compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
-[![OpenAI compatible](https://img.shields.io/badge/API-OpenAI%20compatible-412991?logo=openai&logoColor=white)](#api-reference)
+[![OpenAI compatible](https://img.shields.io/badge/API-OpenAI%20compatible-412991?logo=openai&logoColor=white)](docs/API.md)
 [![Self-hosted](https://img.shields.io/badge/self--hosted-yes-2B8AE6)](#quick-start)
 
 [Quick start](#quick-start) ·
@@ -23,7 +23,7 @@ Pool OpenAI, Anthropic, Gemini, OpenRouter, Mistral, Groq, Z.ai, xAI, GitHub Mod
 [Dashboard](#see-it-in-action) ·
 [How it works](#how-a-request-flows) ·
 [User Guide](docs/USER_GUIDE.md) ·
-[API reference](#api-reference)
+[API reference](docs/API.md)
 
 <br>
 
@@ -103,7 +103,7 @@ Everything below is built in. Nothing needs a plugin, a sidecar or a SaaS accoun
 - **Drop-in OpenAI API**: `/v1/chat/completions` (streaming and non-streaming, tool calls), `/v1/models`.
 - **Multi-provider key pool**: OpenAI, Anthropic, Google Gemini, OpenRouter, Mistral, Groq, Z.ai, xAI, GitHub Models and custom OpenAI-compatible keys, each with optional request cap, token budget, reset schedule and a label.
 - **Master models**: send every request to one chosen model for the whole gateway, or to one chosen model per provider, picked from the models your keys serve. Optionally let every key of a provider share one model list.
-- **Supermode**: ask for the model `palimpsest/supermode` and the gateway picks the best model your pool can serve right now, across every provider and key: quality first, then capacity left. Models that cannot take the request (too long, images, tools) or have no key ready are skipped, and if one fails the next best takes over. See [Supermode](#supermode). Pin a model's starting score from the dashboard when you disagree with the built-in one.
+- **Supermode**: ask for the model `palimpsest/supermode` and the gateway picks the best model your pool can serve right now, across every provider and key: quality first, then capacity left. Models that cannot take the request (too long, images, tools) or have no key ready are skipped, and if one fails the next best takes over. See [Supermode](docs/USER_GUIDE.md#supermode). Pin a model's starting score from the dashboard when you disagree with the built-in one.
 - **Learns from traffic**: context windows, vision and tool support, how reliable each model is, and a requests-per-minute limit for keys whose provider sends none are worked out from what succeeds and what is refused, so the next request avoids what blocked this one.
 - **Live Flow**: watch requests travel from a client through the gateway to a provider and model, and the answer come back, with a history of every call and the keys and models it tried, and which key serves which model.
 - **Key tests**: send one tiny real request through a key, or test every model of a key to find the ones the account can really use. A passing test also lifts a stale pause on that model.
@@ -202,79 +202,9 @@ Set `PALIMPSEST_LOG_OPERATOR_KEY=false` on any deployment whose logs are collect
 >
 > To keep it on loopback, do not publish port 8000 (no `ports:` entry for the host, or keep it bound to `127.0.0.1`). To expose it at all, do it deliberately: set `PALIMPSEST_BIND=0.0.0.0` and `PALIMPSEST_PORT` in `.env`, put a reverse proxy in front with TLS, and set `PALIMPSEST_ALLOW_SIGNUP=false` with a `PALIMPSEST_USER_DAILY_CAP`.
 
-### 3. Add a provider key
+### Next steps
 
-The gateway starts and serves its API without one. To serve `/v1/chat/completions`, give it a key:
-
-```bash
-echo 'PALIMPSEST_PROVIDER_API_KEY=sk-your-key' >> .env
-docker compose up -d
-```
-
-On startup the gateway adds that key to the pool for provider `PALIMPSEST_PROVIDER_NAME` (default `openai`), serving model `PALIMPSEST_PROVIDER_MODEL` (default `gpt-4o-mini`). Clients request that exact model string. Restarting never adds it twice.
-
-Better still, add pool keys through the dashboard or the Operator API - they are encrypted at rest and never returned after creation. `PALIMPSEST_PROVIDER_API_KEY` is the single-key shortcut.
-
-### 4. Create a user and call it
-
-In the dashboard, open **Users → + New user** and copy the API key it shows (it is shown once). Then use it from any OpenAI client by changing the base URL:
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="pgw_live_...")
-reply = client.chat.completions.create(
-    model="gpt-4o-mini",  # a model one of your pool keys serves
-    messages=[{"role": "user", "content": "Hello"}],
-)
-print(reply.choices[0].message.content)
-```
-
-To keep a conversation going server-side, send the same `X-Session-ID` header on each request (`extra_headers={"X-Session-ID": "my-chat"}`); the first reply returns one if you send none.
-
-### 5. Verify
-
-```bash
-curl http://localhost:8000/healthz
-```
-
-It should return `{"status":"ok"}`. Then open the dashboard and sign in with the operator key.
-
-### Handy commands
-
-`make help` lists them all. Every target is a thin wrapper over plain `docker compose`.
-
-| Command | Equivalent |
-| :--- | :--- |
-| `make up` | `docker compose up -d --wait --build` |
-| `make dev` | Hot reload against your working tree |
-| `make test` / `make lint` | Tests and ruff inside the dev container |
-| `make logs` | Tail application logs |
-| `make shell` | Shell inside the app container |
-| `make ps` | Show container status |
-| `make restart` | Restart the app container |
-| `make redis-cli` | Open redis-cli against the running Redis |
-| `make down` | Stop containers, keep data |
-| `make clean` | **Destructive** - also deletes the data volumes and the master key |
-| `make rotate-secrets` | **Destructive** - generate a fresh master key and operator key |
-| `make help` | List every target with its description |
-
-### Development with hot reload
-
-```bash
-make dev
-```
-
-Your working tree is mounted into the container and uvicorn reloads on save. Run tests and lint in the same environment with `make test` and `make lint`.
-
-To work without containers instead, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
-
-### Port and secret notes
-
-- The gateway binds `127.0.0.1:8000` by default. It has no TLS and no rate limiting, so keep it on loopback. Set `PALIMPSEST_BIND=0.0.0.0` in `.env` to expose it deliberately, behind a proxy.
-- `PALIMPSEST_PORT` changes the host port if 8000 is taken.
-- Redis is not published to the host at all - the app reaches it over the compose network. That avoids colliding with a locally installed Redis and keeps an unauthenticated store off the network.
-- **The generated master key is the root of trust for every stored credential.** It lives in the `gateway_secrets` volume. `make clean` and `docker compose down -v` destroy it, making every stored pool key permanently undecryptable. Back up that volume, or set your own `PALIMPSEST_GATE_MASTER_KEY` in `.env` so you control it.
+The gateway is running. To make your first request you need a provider key and a user key: [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) covers adding a key, creating a user, calling the API, the handy `make` commands and port and secret notes. Every setting is in the [User Guide](docs/USER_GUIDE.md#configuration-reference); the endpoints are in the [API reference](docs/API.md).
 
 ### If something goes wrong on first run
 
@@ -283,7 +213,7 @@ To work without containers instead, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 | `Bind for 127.0.0.1:8000 failed: port is already allocated` | Something else uses 8000. Use `PALIMPSEST_PORT=8010 docker compose up -d`. |
 | `failed to resolve reference "redis:..."` | Your Docker cannot pull images - often a proxy or an offline machine. Check `docker pull redis:8.2-alpine`. |
 | Containers start but never become healthy | Run `docker compose logs app`. Most often the image is still building, or a stale container is holding the port: `docker compose down`. |
-| `401` on every request | Send a user API key (`pgw_live_…`) for `/v1/*` and the operator key for `/dashboard/`. See steps 3 and 4 above. |
+| `401` on every request | Send a user API key (`pgw_live_…`) for `/v1/*` and the operator key for `/dashboard/`. See [Getting started](docs/GETTING_STARTED.md). |
 | Chat returns `503` | No pool key can serve that model: check the model name, and the key's state in **Pool Keys** (a key the provider refused is suspended automatically). |
 | Chat requests fail but the dashboard works | No provider key in the pool. Set `PALIMPSEST_PROVIDER_API_KEY` in `.env`, or add a pool key through the Operator API. Everything else works without one. |
 | Dashboard loads but sign-in fails | You need the operator key, not a user key: `docker compose exec app cat /app/.secrets/operator_key`. |
@@ -304,18 +234,6 @@ To work without containers instead, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 | `custom` | Any OpenAI-compatible endpoint | The endpoint's key | Each key sets its own `base_url` (the dashboard asks for it); `PALIMPSEST_CUSTOM_BASE_URL` is only the default for keys that set none. |
 
 Every OpenAI-compatible provider (all but Anthropic, Google and OpenRouter) takes an optional per-key `base_url`, so one gateway can pool several endpoints of the same kind (a local Ollama and a hosted vLLM, say). The provider key is sent to that URL, so it must be `http(s)://host[:port][/path]`; credentials in the URL, query strings and cloud metadata addresses are refused.
-
-## Supermode
-
-Ask for the model `palimpsest/supermode` and the gateway chooses the model for you, so a client needs no model list and no idea which provider has quota left.
-
-```bash
-curl http://localhost:8000/v1/chat/completions \
-  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
-  -d '{"model": "palimpsest/supermode", "messages": [{"role": "user", "content": "Hello"}]}'
-```
-
-For each request the gateway estimates its size and whether it carries images or tools, drops every model that cannot take it or has no key ready, and ranks the rest by quality, then by capacity left. If the chosen model fails, the next best, ranked again from the live pool, takes over, up to `PALIMPSEST_SUPERMODE_FALLBACK_MODELS` more (default 2), all inside one deadline. The model that answered is in the response `model` field and the `X-Palimpsest-Model` header. Quality, context window and capabilities start from a built-in table and are corrected by what the gateway learns; `PALIMPSEST_SUPERMODE_QUALITY` and `PALIMPSEST_SUPERMODE_PROFILES` let you set them yourself. The dashboard's **Supermode** page shows the live ranking, what was picked and why, and where requests went. Details in the [User Guide](docs/USER_GUIDE.md#supermode).
 
 ## Provider protection
 
@@ -366,120 +284,6 @@ The consequence is useful: **give limited keys a cap and leave unlimited keys un
 - **Check sharing rules before you give others access.** Many providers restrict sharing or reselling API access. If other people use your gateway, confirm what each provider's terms allow for your case. Gateway accounts are meant for your own apps and people you are responsible for.
 - **Keep signup closed on anything reachable.** With `PALIMPSEST_ALLOW_SIGNUP=true` (the default), anyone who can reach the gateway can create an account and spend your keys. Set it to `false`, and set a `PALIMPSEST_USER_DAILY_CAP`.
 - **You are responsible for what your users send.** Provider rules apply to the content passing through your keys, not to the gateway.
-
-## Configuration
-
-Everything is configured through `PALIMPSEST_*` environment variables. The full reference - every knob, its default and its bounds - is in [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `PALIMPSEST_GATE_MASTER_KEY` | generated | Fernet key encrypting credentials at rest. Not recoverable. |
-| `PALIMPSEST_GATE_OPERATOR_KEY` | generated | Bootstrap operator key, seeded idempotently on startup. |
-| `PALIMPSEST_LOG_OPERATOR_KEY` | `true` | Print the operator key and dashboard URL in the startup log. |
-| `PALIMPSEST_PROVIDER_API_KEY` | - | Single-key shortcut: added to the pool on startup. |
-| `PALIMPSEST_PROVIDER_NAME` | `openai` | Provider of that key: `openai`, `anthropic`, `google`, `openrouter`, `mistral`, `groq`, `zai`, `xai`, `github` or `custom`. |
-| `PALIMPSEST_PROVIDER_MODEL` | `gpt-4o-mini` | Model that key serves; clients request this string. |
-| `PALIMPSEST_PROVIDER_TIMEOUT` | `60` | Seconds per provider attempt. |
-| `PALIMPSEST_ALLOW_SIGNUP` | `true` | Self-service `POST /v1/accounts`. Set `false` on any reachable gateway: then only an operator key can create accounts. |
-| `PALIMPSEST_REDIS_URL` | `redis://redis:6379/0` | Store location (Compose default). |
-| `PALIMPSEST_RETRY_BUDGET` | `3` | Retries after the first attempt (so at most 4 provider calls). Spending it returns `budget_exhausted` (`429` if every try was rate-limited, else `503`). |
-| `PALIMPSEST_FAILOVER_MAX_WAIT_SECONDS` | `0` | Wait up to this many seconds for a rate-limited key to come back instead of answering `429`. `0` = off. |
-| `PALIMPSEST_COOLDOWN_SECONDS` | `60` | How long a key rests after a transient failure. |
-| `PALIMPSEST_VERBATIM_TURNS_N` | `4` | Recent turns re-sent verbatim when a provider fails over. |
-| `PALIMPSEST_USER_DAILY_CAP` | - | Per-user daily request cap. Unset = no per-user cap. |
-| `PALIMPSEST_BREAKER_FAIL_THRESHOLD` | `5` | Provider-wide failures inside the window that open a provider's circuit breaker. |
-| `PALIMPSEST_BREAKER_WINDOW_SECONDS` | `60` | Window in which those failures are counted. |
-| `PALIMPSEST_BREAKER_OPEN_SECONDS` | `30` | How long an open provider is skipped before one probe request is allowed. |
-| `PALIMPSEST_PROVIDER_MAX_CONCURRENT` | `8` | Most upstream attempts in flight at once per provider. |
-| `PALIMPSEST_SUPERMODE_FALLBACK_MODELS` | `2` | Other models supermode tries, best first, when the chosen one fails. `0` = none. |
-| `PALIMPSEST_SUPERMODE_QUALITY` | `{}` | JSON of model id to quality score (0 to 100) that replaces the built-in score. |
-| `PALIMPSEST_SUPERMODE_PROFILES` | `{}` | JSON of model id to `{"context", "vision", "tools"}` that replaces what the gateway believes about the model. |
-
-*20 of ~49 settings; full reference with defaults and bounds → [docs/USER_GUIDE.md](docs/USER_GUIDE.md)*
-
-Most of these are also tunable at runtime through the Operator API, without a restart.
-
-## API reference
-
-Errors always use the OpenAI envelope: `{"error": {"type", "message", "param", "code"}}`.
-
-### User realm - authenticate with a user API key
-
-| Endpoint | Method | Description |
-| :--- | :--- | :--- |
-| `/v1/accounts` | `POST` | Create an account; the API key is returned once and never again. Open to anyone unless `PALIMPSEST_ALLOW_SIGNUP=false`, which requires an operator key. |
-| `/v1/accounts/{account_id}/keys` | `GET`, `POST` | List or issue API keys for the account. |
-| `/v1/accounts/{account_id}/keys/{key_id}` | `DELETE` | Revoke an API key. |
-| `/v1/chat/completions` | `POST` | OpenAI-compatible chat completions, streaming and non-streaming. |
-| `/v1/models`, `/v1/models/{model_id}` | `GET` | Models the pool currently serves. |
-| `/v1/sessions` | `GET` | List your live sessions, most recently active first (metadata only). |
-| `/v1/sessions/{session_id}` | `DELETE` | Delete one of your sessions and its stored history, permanently. |
-
-Get started with a request:
-
-```bash
-curl http://localhost:8000/v1/chat/completions \
-  -H "Authorization: Bearer $USER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -H "X-Session-ID: my-session" \
-  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Hello"}]}'
-```
-
-Send `X-Session-ID` on every request in a conversation. Omit it and the gateway issues and returns a fresh one, starting a new session. Concurrent turns on the same session are serialized; a turn that cannot get the lock within the wait budget is rejected with `423 session_busy`.
-
-### Operator realm - authenticate with an operator key
-
-> The operator API is served under **two** prefixes. Both are current and both are documented here: `/v1/operator/*` for the pool, and `/operator/v1/*` for operator keys, accounts and configuration.
-
-| Endpoint | Method | Description |
-| :--- | :--- | :--- |
-| `/v1/operator/pool/keys` | `GET`, `POST` | List pool keys, or add one. Raw key material is never returned. |
-| `/v1/operator/pool/keys/{key_id}` | `GET`, `PATCH`, `DELETE` | Inspect, edit or remove a single pool key. |
-| `/v1/operator/pool/keys/{key_id}/suspend` | `POST` | Suspend a key from selection. |
-| `/v1/operator/pool/keys/{key_id}/resume` | `POST` | Return a suspended key to selection. |
-| `/v1/operator/pool/keys/{key_id}/test` | `POST` | Send one tiny request through a key and report whether it answered (`verdict`, latency, reply). Changes no state and counts no usage. |
-| `/v1/operator/pool/keys/{key_id}/test-models` | `POST` | Test every model of a key (up to 30, three at a time) and list which ones answer, to find the models the account can really use. |
-| `/v1/operator/pool/keys/{key_id}/provider-limits` | `GET` | The provider's rate-limit view of a key. |
-| `/v1/operator/pool/keys/{key_id}/sync-limits` | `POST` | Check one OpenRouter key against OpenRouter and correct its local cap and used count. `?apply=false` only reports. |
-| `/v1/operator/pool/sync-limits` | `POST` | The same check for every OpenRouter key. |
-| `/v1/operator/pool/keys/{key_id}/available-models` | `GET` | Models the key's provider offers. |
-| `/v1/operator/pool/available-models` | `POST` | Models a provider offers, for a key not yet in the pool. |
-| `/v1/operator/pool/utilization` | `GET` | Per-key spend and remaining quota. |
-| `/v1/operator/pool/failover-events` | `GET` | Recent failover history. |
-| `/operator/v1/keys` | `GET`, `POST` | List or create operator keys. |
-| `/operator/v1/keys/{key_id}` | `DELETE` | Revoke an operator key. The last active one cannot be revoked. |
-| `/operator/v1/accounts` | `GET` | List user accounts. |
-| `/operator/v1/accounts/{account_id}` | `DELETE` | Delete an account with its keys, sessions and quota counters. |
-| `/operator/v1/accounts/{account_id}/keys` | `GET` | List a user account's keys. |
-| `/operator/v1/accounts/{account_id}/sessions` | `GET` | List a user account's sessions (metadata only). |
-| `/operator/v1/accounts/{account_id}/disable` | `POST` | Disable a user account. |
-| `/operator/v1/accounts/{account_id}/enable` | `POST` | Re-enable a user account. |
-| `/operator/v1/accounts/{account_id}/daily-cap` | `POST` | Override one account's request cap until the next UTC midnight. Refused with `409 pool_low_water` while the pool is at its low-water mark. |
-| `/operator/v1/config` | `GET`, `PATCH` | Read and change runtime-tunable settings. |
-| `/operator/v1/usage` | `GET` | Token usage by account, provider and model. |
-| `/operator/v1/requests` | `GET` | Recent requests (metadata only). |
-| `/operator/v1/overview` | `GET` | Headline numbers for a period against the one before it. |
-| `/operator/v1/stats`, `/operator/v1/stats/hourly` | `GET` | Latency percentiles, error classes, per-key history, traffic per hour. |
-| `/operator/v1/accounts/{account_id}/stats` | `GET` | One user: trend, models, recent requests, cap use. |
-| `/operator/v1/pricing` | `GET`, `PUT` | The price table and optional monthly budget you enter. |
-| `/operator/v1/costs` | `GET` | Spend by day, model and user, month to date and projection. |
-| `/operator/v1/alerts` | `GET` | Alerts firing now. |
-| `/operator/v1/alerts/rules` | `GET`, `PUT` | Alert thresholds and the optional webhook URL. |
-| `/operator/v1/alerts/test` | `POST` | Send one test message to the webhook. |
-| `/operator/v1/audit` | `GET` | Operator actions, newest first. |
-| `/operator/v1/export/usage.csv`, `requests.csv`, `audit.csv` | `GET` | CSV exports. |
-| `/operator/v1/supermode` | `GET` | Supermode settings, statistics for 1 to 90 days, recent supermode requests and the request limits learned for keys. |
-| `/operator/v1/supermode/ranking` | `GET` | The ranking supermode would use now for a request of a given size (`tokens`, `vision`, `tools`), with the reason each dropped model was left out. |
-| `/operator/v1/supermode/score` | `PUT`, `DELETE` | Set (`{"model", "quality"}`, 0 to 100) or drop a model's starting score. Applies on the next request; audited. |
-| `/operator/v1/usage/recent` | `GET` | Recent requests filtered by `outcome`, `provider`, `account_id` and `since`. |
-| `/ops/overview` | `GET` | Pool, per-provider key states, in-flight count and breaker state, live sessions and the recent request mix. A section is `null` when its source is down. |
-| `/metrics` | `GET` | Prometheus text: `pgw_requests_total`, `pgw_provider_inflight`, `pgw_pool_keys`, `pgw_sessions_inflight`. Scrape with an operator bearer token. |
-| `/operator/v1/live` | `GET` | Live request steps after a cursor, for the Live Flow page. Recorded only while a page is polling; metadata only. |
-| `/operator/v1/calls` | `GET` | The newest finished requests, each with every key and model it tried. |
-| `/operator/v1/system` | `GET` | Process and Redis health and retention. |
-| `/operator/v1/metrics` | `GET` | Prometheus text format; scrape with an operator bearer token. |
-
-`GET /healthz` and `GET /` are unauthenticated.
 
 ## Operator dashboard
 
