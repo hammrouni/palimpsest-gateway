@@ -23,7 +23,8 @@ Pool OpenAI, Anthropic, Gemini, OpenRouter, Mistral, Groq, Z.ai, xAI, GitHub Mod
 [Dashboard](#see-it-in-action) ·
 [How it works](#how-a-request-flows) ·
 [User Guide](docs/USER_GUIDE.md) ·
-[API reference](docs/API.md)
+[API reference](docs/API.md) ·
+[Blog post](https://dev.to/hammrouni/how-i-built-an-open-source-llm-key-pool-gateway-and-why-you-might-want-one-3jf9)
 
 <br>
 
