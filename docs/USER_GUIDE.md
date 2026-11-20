@@ -12,6 +12,7 @@ Complete configuration and operations reference. For a quick start, see the [REA
 - [Provider key pool](#provider-key-pool)
 - [Paid and free keys](#paid-and-free-keys)
 - [Failover and context reconstruction](#failover-and-context-reconstruction)
+- [Provider protection](#provider-protection)
 - [Accounts and API keys](#accounts-and-api-keys)
 - [Errors](#errors)
 - [Operator dashboard](#operator-dashboard)
@@ -185,6 +186,10 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | `PALIMPSEST_RETRY_BUDGET` | `3` | Retries after the first attempt, so a request makes at most `RETRY_BUDGET + 1` provider calls. `0` disables failover (env only; the runtime API accepts 1–20). Spending it returns `budget_exhausted`: a `429` when every try was a rate or quota limit, otherwise a `503`. |
 | `PALIMPSEST_COOLDOWN_SECONDS` | `60` | How long a key rests after a transient provider failure. Minimum 1. |
 | `PALIMPSEST_FAILOVER_MAX_WAIT_SECONDS` | `0` | When every key for the model is paused but one comes back within this many seconds, the request waits for it instead of answering `429`. `0` turns it off; at most 30. The wait holds the session lock, so keep it short. |
+| `PALIMPSEST_BREAKER_FAIL_THRESHOLD` | `5` | Provider-wide failures (5xx, timeout, unreachable) inside the window that open a provider's [circuit breaker](#provider-protection). Minimum 1. |
+| `PALIMPSEST_BREAKER_WINDOW_SECONDS` | `60` | Window in which those failures are counted. Minimum 1. |
+| `PALIMPSEST_BREAKER_OPEN_SECONDS` | `30` | How long an open provider is skipped before one probe request is allowed. Minimum 1. |
+| `PALIMPSEST_PROVIDER_MAX_CONCURRENT` | `8` | Most upstream attempts in flight at once per provider; a provider at its cap is skipped. Minimum 1. |
 | `PALIMPSEST_SUPERMODE_PROFILES` | `{}` | JSON object of model id to what the gateway should believe about it, for [supermode](#supermode): `{"my-model": {"context": 128000, "vision": true, "tools": true}}`. Each field replaces the built-in value; `context` and `tools` may be `null` (unknown, never filtered on). An unknown field or a bad value is refused at startup. |
 | `PALIMPSEST_SUPERMODE_QUALITY` | `{}` | JSON object of model id to quality score (0–100) for [supermode](#supermode). Replaces the built-in score of that exact model, or scores a model the built-in table does not know. |
 | `PALIMPSEST_SUPERMODE_FALLBACK_MODELS` | `2` | How many other models supermode tries, best first, when every key of its chosen model is spent. `0` turns model fallback off; at most 10. |
@@ -363,6 +368,15 @@ The dashboard has a **Supermode** page (Monitoring group) that shows how it work
 
 The statistics start when supermode is first used after this version is installed. They are kept for 90 days (daily counters) and the last 300 requests, and hold only names, counts and timings, never message content. `GET /operator/v1/supermode?days=N` returns them. A request to a real model name is not counted. With a master model set the page says supermode is bypassed.
 
+#### Setting a model's start score
+
+The built-in table is a starting guess. To place a model yourself, open the **Supermode** page, type a score from 0 to 100 in the **Start score** column of the ranking and press **Set**; **Reset** returns the model to its table (or environment) value. It is stored in Redis, applies on the next request with no restart, and is audited (`supermode.score.set`, `supermode.score.clear`). It beats `PALIMPSEST_SUPERMODE_QUALITY` for the same exact model id. It is only the starting point: the failure, rate-limit and refusal penalties still apply on top, so a pinned model that starts failing sinks by itself.
+
+```bash
+curl -X PUT http://localhost:8000/operator/v1/supermode/score   -H "Authorization: Bearer $OPERATOR_KEY" -H "Content-Type: application/json"   -d '{"model": "gpt-4o-mini", "quality": 70}'
+curl -X DELETE "http://localhost:8000/operator/v1/supermode/score?model=gpt-4o-mini"   -H "Authorization: Bearer $OPERATOR_KEY"
+```
+
 `master_model` still wins: with it set, supermode requests go to the master like any other. The pick is made per request, so two turns of one session can be answered by different models when capacity changes between them.
 
 ### Live Flow
@@ -513,6 +527,16 @@ A replacement provider has no idea what the previous one was talking about. The 
 So the payload is bounded by the window rather than by the conversation length, and the client never has to resend history. When the session has no stored history (or it cannot be read), the replacement provider gets the same messages the first attempt got, so a client that sends its own history keeps it. A request with `"use_history": false` is always retried with exactly the messages it sent.
 
 To give a replacement provider more context, raise `PALIMPSEST_VERBATIM_TURNS_N` (runtime-tunable). The trade-off is a larger payload on every failover.
+
+## Provider protection
+
+Two guards run before every upstream call. Neither spends a retry: a skipped provider just means the next suitable key is tried, and when nothing is left the usual `503 pool_exhausted` applies.
+
+**Circuit breaker.** Provider-wide trouble (a 5xx, a timeout, an unreachable endpoint) is counted per provider. When `PALIMPSEST_BREAKER_FAIL_THRESHOLD` of them land within `PALIMPSEST_BREAKER_WINDOW_SECONDS`, the provider opens and every request skips it for `PALIMPSEST_BREAKER_OPEN_SECONDS`. Then it is half open: exactly one request is let through, and its result closes the breaker or opens it again. A refusal tied to one key (401, 403, 429) is a key problem and never counts. State is kept in Redis, so every gateway process sees the same breaker. If Redis cannot be read, the breaker fails open (the call goes through) and writes a `breaker_fail_open` audit entry, so the outage stays visible.
+
+**Concurrency gate.** At most `PALIMPSEST_PROVIDER_MAX_CONCURRENT` attempts are in flight per provider across the whole gateway. An attempt over the cap skips that provider instead of waiting. A slot is held for the attempt and the wait for the first byte, not for a whole stream, and a slot leaked by a crashed request expires by itself after twice the provider timeout.
+
+Look at both through `GET /ops/overview` (per provider: key counts by state, `inflight`, `cap`, `breaker` state; plus pool, live sessions and the recent request mix) and `GET /metrics` (Prometheus text: `pgw_requests_total`, `pgw_provider_inflight`, `pgw_pool_keys`, `pgw_sessions_inflight`). Both need an operator bearer token, and a section of the overview is `null` when its source is down rather than failing the call. `GET /operator/v1/usage/recent` lists recent requests and filters by `outcome`, `provider`, `account_id` and `since` (ISO 8601).
 
 ## Accounts and API keys
 

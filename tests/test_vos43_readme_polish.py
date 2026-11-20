@@ -34,7 +34,6 @@ def test_topics_cover_required_set():
 
 
 def test_readme_banner_lists_all_7_providers():
-    banner = README.split("\n\n", 6)[-1] if len(README) > 200 else README
     # banner line at top (line 9)
     lines = README.splitlines()
     assert "Mistral" in lines[8] and "Groq" in lines[8] and "custom" in lines[8].lower(), lines[8]
