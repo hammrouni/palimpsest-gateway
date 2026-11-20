@@ -11,8 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_store
-from app.audit import audit
 from app.api.operator_deps import get_current_operator
+from app.audit import audit
 from app.config import get_settings
 from app.pool.registry import PoolRegistry
 from app.router import supermode_stats
