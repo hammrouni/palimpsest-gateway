@@ -300,3 +300,46 @@ class UsageStore:
             if len(out) >= limit:
                 break
         return out
+
+    async def recent_filtered(
+        self,
+        *,
+        outcome: str | None = None,
+        provider: str | None = None,
+        account_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Recent requests matching every given filter, newest first.
+
+        ``total`` counts all matches inside the retained window; ``entries`` is
+        capped at ``limit``. Records carry no key ids or message content.
+        """
+        limit = max(1, limit)
+        raw = await self.redis.lrange(_RECENT_KEY, 0, get_settings().usage_recent_max - 1)
+        total = 0
+        entries: list[dict[str, Any]] = []
+        for item in raw:
+            try:
+                record = json.loads(_text(item))
+            except ValueError:
+                continue
+            if outcome and record.get("outcome") != outcome:
+                continue
+            if provider and record.get("provider") != provider:
+                continue
+            if account_id and record.get("account_id") != account_id:
+                continue
+            if since is not None:
+                try:
+                    when = datetime.fromisoformat(record.get("timestamp", ""))
+                except ValueError:
+                    continue
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=UTC)
+                if when < since:
+                    continue
+            total += 1
+            if len(entries) < limit:
+                entries.append(record)
+        return {"object": "list", "total": total, "entries": entries}

@@ -67,7 +67,7 @@ function smSteps(config) {
 function smScoreRules(config) {
   const rows = [
     ['Quality tier', 'start', '0 to 100 from a built-in table matched on the model name (provider prefixes and ":free" are ignored). A model the table does not know starts low.'],
-    ['Your override', 'replaces', Object.keys(config.quality_overrides).length ? Object.keys(config.quality_overrides).length + ' model(s) overridden: ' + Object.entries(config.quality_overrides).map(([m, q]) => m + ' = ' + q).join(', ') : 'None set. PALIMPSEST_SUPERMODE_QUALITY replaces the score of a model by its exact name.'],
+    ['Your override', 'replaces', Object.keys(config.quality_overrides).length ? Object.keys(config.quality_overrides).length + ' model(s) overridden: ' + Object.entries(config.quality_overrides).map(([m, q]) => m + ' = ' + q).join(', ') : 'None set. Type a score in the table below to place a model, or use PALIMPSEST_SUPERMODE_QUALITY. The penalties below still apply on top, so a model you place that starts failing sinks by itself.'],
     ['Failure rate', '− up to 20', 'Once a model has 5 requests of history: 20 points times its share of provider-side failures. Network faults on the gateway side do not count.'],
     ['Recent rate limit', '− 5', 'For 2 minutes after the model got a 429.'],
     ['Refused a request', '− 30', 'For 30 minutes after it turned down a request that another model then served.'],
@@ -182,6 +182,55 @@ function smScoreCell(row) {
   return cell;
 }
 
+/* Set or reset the starting score of one model. The failure penalty keeps applying on top. */
+function smScoreEditor(row) {
+  const input = el('input');
+  input.type = 'number';
+  input.min = '0';
+  input.max = '100';
+  input.step = '1';
+  input.className = 'sm-score-input';
+  input.value = String(row.override !== null ? row.override : row.base_quality);
+  input.setAttribute('aria-label', 'Starting score for ' + row.model);
+  const run = async (task, done) => {
+    try {
+      await task();
+      supermodePage.panel.report(done, 'ok');
+      await loadSupermodeRanking();
+    } catch (err) {
+      if (!(err instanceof SignedOut)) {
+        supermodePage.panel.report(err.message, 'error');
+      }
+    }
+  };
+  const save = button('Set', null, () => {
+    const quality = Math.round(Number(input.value));
+    if (input.value === '' || !(quality >= 0 && quality <= 100)) {
+      supermodePage.panel.report('A score is a whole number from 0 to 100.', 'error');
+      return;
+    }
+    run(
+      () =>
+        apiFetch(SUPERMODE_PATH + '/score', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: row.model, quality }),
+        }),
+      row.model + ' now starts at ' + quality + '.'
+    );
+  });
+  const cell = el('div', 'sm-score-edit');
+  cell.append(input, save);
+  if (row.override !== null) {
+    cell.append(
+      button('Reset', null, () =>
+        run(() => apiFetch(SUPERMODE_PATH + '/score?model=' + encodeURIComponent(row.model), { method: 'DELETE' }), row.model + ' is back to the table score.')
+      )
+    );
+  }
+  return cell;
+}
+
 function drawSupermodeRanking(data) {
   const needs = data.needs;
   const lead = el(
@@ -195,6 +244,7 @@ function drawSupermodeRanking(data) {
       { label: 'Model', cell: (row) => row.model },
       { label: 'Provider', cell: (row) => row.providers.map(providerName).join(', ') },
       { label: 'Score', cell: smScoreCell },
+      { label: 'Start score', cell: smScoreEditor },
       { label: 'Context', cell: (row) => (row.context === null ? 'unknown' : fmtCompact(row.context)) },
       { label: 'Images', cell: (row) => (row.vision ? 'yes' : 'no') },
       { label: 'Tools', cell: (row) => (row.tools === null ? 'unknown' : row.tools ? 'yes' : 'no') },

@@ -525,3 +525,38 @@ async def test_unsupported_params_are_dropped_except_when_the_request_uses_tools
     await attempt(registry, record.id, "m", [{"role": "user", "content": "hi"}], **extra)
 
     assert calls[0]["drop_params"] is expected
+
+
+def _signed_parts(model: str) -> list:
+    """The ``thoughtSignature`` of every function call litellm builds for ``model``."""
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        _gemini_convert_messages_with_history,
+    )
+
+    history = [
+        {"role": "user", "content": "list files"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "a.txt"},
+    ]
+    contents = _gemini_convert_messages_with_history(messages=history, model=model)
+    return [
+        part.get("thoughtSignature")
+        for content in contents
+        for part in content["parts"]
+        if "function_call" in part
+    ]
+
+
+def test_gemini_4_gets_a_placeholder_signature_for_earlier_tool_calls():
+    assert _signed_parts("gemini-4-hydrogen") == [_signed_parts("gemini-3.1-flash-lite")[0]]
+    assert _signed_parts("gemini-4-hydrogen")[0]
+
+
+def test_older_gemini_models_are_still_sent_no_signature():
+    assert _signed_parts("gemini-2.5-flash") == [None]

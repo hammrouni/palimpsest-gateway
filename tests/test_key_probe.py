@@ -151,6 +151,28 @@ async def test_a_failed_test_never_changes_key_state(registry, redis, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_a_passing_test_lifts_a_stale_pause_on_that_model_only(registry, monkeypatch):
+    """A model paused as 'daily limit' that answers a test again must rejoin routing."""
+    record = await _add(registry, models=("a-model", "b-model"))
+    await registry.mark_cooldown(record.id, model="a-model", seconds=86400, reason="daily_limit")
+    await registry.mark_cooldown(record.id, model="b-model", seconds=86400, reason="daily_limit")
+    assert await registry.routable_keys("a-model") == []
+
+    _script(monkeypatch, _answer())
+    result = await probe_key(registry, record.id, "a-model")
+
+    assert result["ok"] is True and result["pause_cleared"] is True
+    assert [k.id for k in await registry.routable_keys("a-model")] == [record.id]
+    assert await registry.routable_keys("b-model") == []  # untouched
+
+    # A failing test never lifts a pause.
+    await registry.mark_cooldown(record.id, model="a-model", seconds=86400, reason="daily_limit")
+    _script(monkeypatch, _failure(429, "slow down"))
+    await probe_key(registry, record.id, "a-model")
+    assert await registry.routable_keys("a-model") == []
+
+
+@pytest.mark.asyncio
 async def test_provider_text_is_shown_with_key_shaped_strings_removed(registry, monkeypatch):
     record = await _add(registry)
     _script(monkeypatch, _failure(401, "Incorrect API key provided: sk-live-abcdef1234567890"))

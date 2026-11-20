@@ -12,6 +12,44 @@ drift. The running version is shown in the dashboard's **System** section and in
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-20
+
+### Added
+- Per-provider circuit breaker: after `PALIMPSEST_BREAKER_FAIL_THRESHOLD` (default 5)
+  provider-wide failures (5xx, timeout, unreachable) inside
+  `PALIMPSEST_BREAKER_WINDOW_SECONDS` (60) a provider opens for
+  `PALIMPSEST_BREAKER_OPEN_SECONDS` (30). Requests skip an open provider without spending
+  a retry; after the pause one probe request decides whether it closes. Per-key refusals
+  (401, 429) never count. If Redis cannot be read the breaker lets the call through and
+  writes a `breaker_fail_open` audit entry.
+- Per-provider concurrency gate: at most `PALIMPSEST_PROVIDER_MAX_CONCURRENT` (default 8)
+  upstream attempts are in flight per provider; a provider at its cap is skipped, not
+  waited on. A slot covers the attempt and time to first byte, not a whole stream, and a
+  slot leaked by a crash expires on its own.
+- Ops view for operators: `GET /ops/overview` (pool, per-provider key states, in-flight
+  count, breaker state, live sessions, recent request mix; a section is `null` when its
+  source is down) and `GET /metrics` in Prometheus text (`pgw_requests_total`,
+  `pgw_provider_inflight`, `pgw_pool_keys`, `pgw_sessions_inflight`).
+- `GET /operator/v1/usage/recent`: recent requests filtered by `outcome`, `provider`,
+  `account_id` and `since`.
+- Supermode start score: set a model's score (0 to 100) from the Supermode page
+  (**Start score** column, Set and Reset) or `PUT` / `DELETE /operator/v1/supermode/score`.
+  It applies on the next request, needs no restart, beats `PALIMPSEST_SUPERMODE_QUALITY`
+  for the same model, and is audited. Failure, throttle and refusal penalties still apply
+  on top, so a pinned model that starts failing sinks by itself.
+- README screenshots of the dashboard, made from demo data.
+
+### Changed
+- A passing key test now lifts a stale pause on the tested model of that key, since the
+  provider just proved it serves it. The test result carries `pause_cleared`. A failed
+  test still changes no state.
+- Supermode's built-in score table knows `gemini-4-hydrogen` (99).
+
+### Fixed
+- Gemini 3 and later (including `gemini-4-*`) no longer fail with a 400 when a
+  conversation with earlier tool calls moves to them from another model: the placeholder
+  thought signature is now sent for every `gemini-N` with N of 3 or more.
+
 ## [1.2.0] - 2026-11-13
 
 ### Added

@@ -348,6 +348,16 @@ class SessionStore:
         if stale:
             await self.redis.srem(index_key, *stale)
 
+    async def live_session_count(self) -> int:
+        """Session records across all accounts (history, lock and index keys excluded)."""
+        count = 0
+        async for raw in self.redis.scan_iter(match="pgw:user:*:session:*", count=500):
+            key = raw.decode() if isinstance(raw, bytes) else raw
+            if key.endswith((":history", ":lock")):
+                continue
+            count += 1
+        return count
+
     def _decode_dict(self, data: dict[Any, Any]) -> dict[str, Any]:
         """Decode a Redis hash (bytes or str)."""
         if not data:
