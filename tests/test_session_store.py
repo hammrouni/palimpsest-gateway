@@ -346,3 +346,16 @@ async def test_get_metadata_handles_corrupt_turn_count(store):
     meta = await store.get_metadata("account1", "s1")
     assert meta["turn_count"] == 0
 
+
+
+def test_stored_exchanges_are_compressed_and_read_back_both_formats():
+    from app.session.store import pack_exchange, unpack_exchange
+
+    exchange = {"ts": "t", "messages": [{"role": "tool", "content": "line of output\n" * 3000}]}
+    packed = pack_exchange(exchange)
+
+    assert packed.startswith("z1:") and len(packed) < len(str(exchange)) / 5
+    assert unpack_exchange(packed) == exchange
+    assert unpack_exchange('{"ts": "t", "messages": []}') == {"ts": "t", "messages": []}
+    small = {"ts": "t", "messages": [{"role": "user", "content": "hi"}]}
+    assert not pack_exchange(small).startswith("z1:")

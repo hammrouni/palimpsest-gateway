@@ -247,15 +247,30 @@ async def test_a_refused_call_is_kept_too_and_the_list_can_be_filtered(client, r
 
 
 @pytest.mark.asyncio
-async def test_the_history_keeps_only_as_many_calls_as_the_recent_requests_do(redis, monkeypatch):
+async def test_the_history_keeps_at_most_calls_max_records(redis, monkeypatch):
     from app.usage import calls
 
-    monkeypatch.setattr(get_settings(), "usage_recent_max", 10)
-    for i in range(25):
+    monkeypatch.setattr(get_settings(), "calls_max", 500)
+    for i in range(520):
         await calls.record(redis, {"rid": str(i), "account_id": "a"})
 
     kept = await calls.recent(redis, 1000)
-    assert len(kept) == 10 and kept[0]["rid"] == "24"
+    assert len(kept) == 500 and kept[0]["rid"] == "519"
+
+
+@pytest.mark.asyncio
+async def test_the_history_drops_calls_older_than_the_retention(redis, monkeypatch):
+    import time
+
+    from app.usage import calls
+
+    monkeypatch.setattr(get_settings(), "calls_retention_days", 7)
+    now = int(time.time() * 1000)
+    for i, age_days in enumerate((9, 8, 6, 1)):
+        await calls.record(redis, {"rid": str(i), "account_id": "a", "t1": now - age_days * 86_400_000})
+    await calls.record(redis, {"rid": "new", "account_id": "a", "t1": now})
+
+    assert [c["rid"] for c in await calls.recent(redis, 100)] == ["new", "3", "2"]
 
 
 @pytest.mark.asyncio

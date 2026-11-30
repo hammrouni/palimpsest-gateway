@@ -12,7 +12,23 @@ drift. The running version is shown in the dashboard's **System** section and in
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-30
+
 ### Added
+- **Provider pinning.** A model name alone is not unique: two providers can serve the
+  same one, each with its own limits, tool support and health. A client can now send
+  `<provider>/<model>` (for example `groq/openai/gpt-oss-120b`) to use only that
+  provider's keys; the bare name still spreads over every provider that serves it, and
+  a name served as-is always beats a prefix reading. Responses show the real model name,
+  without the prefix. What the gateway learns and what supermode ranks is kept per
+  provider when several serve a name, and under the bare name when only one does.
+- `PALIMPSEST_LIST_PROVIDER_MODELS` (default `false`): when on, `GET /v1/models` also
+  lists `<provider>/<model>` for every model that two or more providers serve.
+- Session history is stored deflated (about 6x smaller); older plain-JSON entries are
+  still read.
+- `PALIMPSEST_CALLS_RETENTION_DAYS` (default 7) and `PALIMPSEST_CALLS_MAX` (default
+  100000): the Live Flow call history is now bounded by age and a hard cap instead of
+  the 500-record Requests limit, so the page shows a long history.
 - Pool keys carry a **Supermode** flag. A key turned off still serves direct requests,
   but supermode no longer picks any of its models. Set it when adding or editing a key;
   the Pool Keys table shows the state, and the ranking names `supermode_off` as the reason
@@ -57,6 +73,9 @@ drift. The running version is shown in the dashboard's **System** section and in
   delete racing the write cannot recreate an immortal partial hash.
 - Exclusion markers and token carry-over are compare-and-set scripts: a short cooldown can
   no longer replace a live exhaustion, and a concurrent token increment is never lost.
+- Usage, stats and supermode day counters no longer carry a TTL, so Redis `volatile-lru`
+  can never evict days of history under memory pressure; the week past retention is
+  deleted explicitly instead.
 - Settlement clamps the counter at the key's daily cap instead of overshooting it.
 - The circuit breaker allows exactly one half-open probe (other callers stay blocked) and
   a straggler success can no longer close a breaker that is still open.
@@ -82,6 +101,13 @@ drift. The running version is shown in the dashboard's **System** section and in
   chart matches what the log shows.
 
 ### Changed
+- The default `SESSION_TTL_HOURS` is 72 (was 48), and `SESSION_LOCK_WAIT_MS` is 120000
+  (was 2000) so a long reply no longer makes the next turn of a session fail early.
+- Supermode skips models that have never worked on any key instead of retrying them on
+  every pick; the ranking names `never_worked` as the reason. Candidate state is read in
+  batches.
+- The dashboard shows each provider's limits, the models currently unavailable and the
+  reason a call failed, and the Live Flow, Requests and chart pages were reworked.
 - Supermode's ranking reads the pool once for all targets (used counters, observed rate
   limits, model pauses and learned limits) instead of once per model, and a tie now goes
   to the model with more ready keys before capacity. A large model catalogue no longer
@@ -91,7 +117,7 @@ drift. The running version is shown in the dashboard's **System** section and in
   age is shown instead of leaving a stalled feed looking live.
 - Session storage is bounded: exchanges are capped by bytes
   (`SESSION_MAX_EXCHANGE_BYTES`, default 64 KiB), a session by exchange count
-  (`SESSION_MAX_EXCHANGES`, default 100) and idle time (`SESSION_TTL_HOURS`, default 48).
+  (`SESSION_MAX_EXCHANGES`, default 100) and idle time (`SESSION_TTL_HOURS`, default 72).
   The session index is a ZSET scored by last activity, so expiry is one range delete; the
   old SET index is drained into it in small batches. `GET /v1/sessions` is paged
   (`limit`/`offset`).
@@ -101,9 +127,9 @@ drift. The running version is shown in the dashboard's **System** section and in
   a minute per key.
 - Moderation/region regexes are split in the classifier; usage marker keys hash the
   client-supplied model name so it cannot mint unbounded Redis keys.
-- The Compose Redis service caps memory (currently 12 GiB, above the legacy working set;
-  lower it to 2 GiB once the old 7-day sessions have expired) with `noeviction`; the
-  gateway passes the new session and cache settings through.
+- The Compose Redis service caps memory at 1 GiB with `volatile-lru`: only keys that carry
+  a TTL (session history) can be evicted; the gateway passes the new session and cache
+  settings through.
 - `anyio` is now a direct dependency (the streaming finalizer relies on its shielded
   cancel scope).
 
@@ -369,7 +395,10 @@ drift. The running version is shown in the dashboard's **System** section and in
   with failover, per-key and per-user caps, session history, an operator API and
   dashboard.
 
-[Unreleased]: https://github.com/hammrouni/palimpsest-gateway/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/hammrouni/palimpsest-gateway/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/hammrouni/palimpsest-gateway/compare/v1.3.1...v1.4.0
+[1.3.1]: https://github.com/hammrouni/palimpsest-gateway/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/hammrouni/palimpsest-gateway/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/hammrouni/palimpsest-gateway/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/hammrouni/palimpsest-gateway/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/hammrouni/palimpsest-gateway/compare/v1.0.0...v1.1.0

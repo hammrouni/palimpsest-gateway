@@ -12,8 +12,8 @@ Layout in Redis:
   changes, ``vision`` / ``tools`` requests that needed them, ``lat_sum`` /
   ``lat_n`` latency of answered requests, and ``served:<model>``,
   ``first:<model>``, ``provider:<provider>``, ``cause:<cause>``,
-  ``acct:<account_id>`` per-name counts. The hash expires after
-  ``RETENTION_DAYS``.
+  ``acct:<account_id>`` per-name counts. The hash has no TTL (Redis would evict
+  it under memory pressure); the day past ``RETENTION_DAYS`` is deleted instead.
 * ``pgw:supermode:events`` is a list of JSON events, newest first, capped.
 
 Names come from the pool (a model is only picked if a key serves it), so the
@@ -25,6 +25,8 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from app.usage.stats import stale_day_stamps
 
 logger = logging.getLogger("palimpsest.supermode")
 
@@ -77,7 +79,8 @@ async def record(redis: Any, event: dict[str, Any]) -> None:
         pipe.hincrby(day, "tools", 1)
     if event.get("account_id"):
         pipe.hincrby(day, "acct:" + _name(event["account_id"]), 1)
-    pipe.expire(day, RETENTION_DAYS * 86400)
+    pipe.persist(day)
+    pipe.delete(*(_DAY.format(day=stamp) for stamp in stale_day_stamps(now, RETENTION_DAYS)))
     pipe.lpush(_EVENTS, json.dumps({**event, "ts": now.isoformat()}, default=str))
     pipe.ltrim(_EVENTS, 0, EVENTS_MAX - 1)
     await pipe.execute()

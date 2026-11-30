@@ -7,9 +7,11 @@ a very large prompt cannot grow Redis without bound. The sessions index is a
 ZSET scored by last activity, so expiry is one range delete instead of a sweep
 of every member.
 """
+import base64
 import json
 import logging
 import time
+import zlib
 from datetime import UTC, datetime
 from typing import Any
 
@@ -115,6 +117,27 @@ def _pairs_to_dict(values: Any) -> dict[Any, Any]:
     if isinstance(values, dict):
         return values
     return {values[index]: values[index + 1] for index in range(0, len(values) - 1, 2)}
+
+
+_PACKED = "z1:"
+
+
+def pack_exchange(exchange: dict[str, Any]) -> str:
+    """An exchange as stored: JSON, deflated and base64 encoded (about 6x smaller).
+
+    Tool-heavy turns are repetitive text, so compression keeps the history cheap
+    in Redis. ``unpack_exchange`` also reads the plain JSON older entries use.
+    """
+    raw = json.dumps(exchange, ensure_ascii=False, default=str).encode()
+    packed = base64.b64encode(zlib.compress(raw, 6)).decode("ascii")
+    return _PACKED + packed if len(packed) + len(_PACKED) < len(raw) else raw.decode()
+
+
+def unpack_exchange(item: Any) -> Any:
+    text = _text(item)
+    if text.startswith(_PACKED):
+        return json.loads(zlib.decompress(base64.b64decode(text[len(_PACKED):])))
+    return json.loads(text)
 
 
 def _encoded_len(exchange: dict[str, Any]) -> int:
@@ -354,7 +377,7 @@ class SessionStore:
         """
         now = datetime.now(UTC).isoformat()
         exchange = fit_exchange(messages, now, self.max_exchange_bytes)
-        payload = json.dumps(exchange, ensure_ascii=False, default=str)
+        payload = pack_exchange(exchange)
 
         appended = await self._append_script(
             keys=[
@@ -428,8 +451,8 @@ class SessionStore:
         out: list[dict[str, Any]] = []
         for item in items:
             try:
-                out.append(json.loads(_text(item)))
-            except (json.JSONDecodeError, TypeError, ValueError):
+                out.append(unpack_exchange(item))
+            except (json.JSONDecodeError, TypeError, ValueError, zlib.error):
                 logger.warning(
                     json.dumps(
                         {

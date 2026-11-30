@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     # ``session_max_exchange_bytes`` keeps its newest messages whole; a session
     # keeps at most ``session_max_exchanges`` exchanges and expires after
     # ``session_ttl_hours`` without activity.
-    session_ttl_hours: int = Field(default=48, ge=1, le=720)
+    session_ttl_hours: int = Field(default=72, ge=1, le=720)
     session_max_exchanges: int = Field(default=100, ge=1, le=1000)
     session_max_exchange_bytes: int = Field(default=65536, ge=1024, le=1048576)
 
@@ -98,6 +98,10 @@ class Settings(BaseSettings):
     # Operator statistics: days of token counters kept, recent requests kept.
     usage_retention_days: int = Field(default=90, ge=1, le=365)
     usage_recent_max: int = Field(default=500, ge=10, le=10000)
+    # Call history (``usage:calls``): one compact record per request, kept for
+    # ``calls_retention_days`` and never more than ``calls_max`` records.
+    calls_retention_days: int = Field(default=7, ge=1, le=90)
+    calls_max: int = Field(default=100000, ge=500, le=1000000)
 
     # Per-provider circuit breaker: this many failed upstream attempts within
     # the window open it; it stays open for breaker_open_seconds, then one

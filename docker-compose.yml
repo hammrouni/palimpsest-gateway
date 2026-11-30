@@ -47,7 +47,7 @@ services:
       PALIMPSEST_RETRY_BUDGET: "${PALIMPSEST_RETRY_BUDGET:-3}"
       PALIMPSEST_COOLDOWN_SECONDS: "${PALIMPSEST_COOLDOWN_SECONDS:-60}"
       # Session storage is bounded; see the settings in app/config.py.
-      PALIMPSEST_SESSION_TTL_HOURS: "${PALIMPSEST_SESSION_TTL_HOURS:-48}"
+      PALIMPSEST_SESSION_TTL_HOURS: "${PALIMPSEST_SESSION_TTL_HOURS:-72}"
       PALIMPSEST_SESSION_MAX_EXCHANGES: "${PALIMPSEST_SESSION_MAX_EXCHANGES:-100}"
       PALIMPSEST_SESSION_MAX_EXCHANGE_BYTES: "${PALIMPSEST_SESSION_MAX_EXCHANGE_BYTES:-65536}"
       PALIMPSEST_POOL_CACHE_SECONDS: "${PALIMPSEST_POOL_CACHE_SECONDS:-1}"
@@ -70,15 +70,16 @@ services:
   redis:
     # Pinned to a minor version so an upstream push cannot change behaviour.
     image: redis:8.2-alpine
-    # Bound the instance. The dataset was 3.92 GB on 2026-11-29 (58,469 of
-    # 58,509 keys carry a TTL), so 2gb is below the legacy session history and
-    # the old sessions are evicted as they age out. `volatile-lru` evicts only
-    # keys that have a TTL, so the 40 non-expiring keys (config, pool cache)
-    # are never dropped. The previous 12gb/noeviction kept 7.95 GB of host RAM.
+    # Bound the instance. Session history is stored deflated (about 6x smaller),
+    # kept 72 h, so the working set is a few hundred MB. History counters
+    # (stats:day, usage:day, supermode day) carry no TTL and are never evicted:
+    # `volatile-lru` evicts only keys that have one, so under pressure it drops old
+    # session history first. Keep the cap above the dataset: a too-small cap makes
+    # Redis evict while it loads its own snapshot.
     command:
       - redis-server
       - --maxmemory
-      - 2gb
+      - 1gb
       - --maxmemory-policy
       - volatile-lru
     # Not published to the host: Redis has no auth here, and the app reaches it

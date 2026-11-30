@@ -134,6 +134,18 @@ async def chat_provider_mock(redis, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+async def _drain_usage_tasks():
+    """Let fire-and-forget usage recording finish before the test's loop closes.
+
+    Otherwise pending tasks are destroyed with the loop and log teardown noise.
+    """
+    yield
+    from app.usage.store import drain
+
+    await drain()
+
+
+@pytest.fixture(autouse=True)
 def _pool_master_key():
     """Ensure PALIMPSEST_GATE_MASTER_KEY is set for the whole session.
 

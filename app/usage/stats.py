@@ -7,7 +7,9 @@ account ids, failure classes, and models only for served requests.
 
 Layout in Redis, one hash per UTC bucket:
 
-* ``stats:day:<YYYYMMDD>`` expires after ``usage_retention_days``.
+* ``stats:day:<YYYYMMDD>`` carries no TTL: Redis evicts only keys that have one
+  (``volatile-lru``), so a TTL let memory pressure silently erase days of history.
+  Old days are deleted explicitly after ``usage_retention_days`` instead.
 * ``stats:hour:<YYYYMMDDHH>`` expires after ``HOURLY_RETENTION_HOURS``.
 
 Fields are ``|``-separated: ``<scope>|<name>|<metric>``. Metrics are ``req``,
@@ -48,6 +50,25 @@ THROTTLED_OUTCOMES = frozenset({"exhausted_429", "rejected_user_cap", "rejected_
 UNAUTHENTICATED = "unauthenticated"
 # The pool had no key left for the request, whatever status it was given.
 _POOL_EXHAUSTED_OUTCOMES = frozenset({"exhausted_429", "exhausted_503"})
+
+
+_SWEEP_DAYS = 8
+
+
+def stale_day_stamps(now: datetime, retention_days: int) -> list[str]:
+    """``YYYYMMDD`` stamps just past the retention window.
+
+    Day hashes carry no TTL, so each write deletes a week of them, not one: a quiet
+    day with no write cannot leave a hash behind forever.
+    """
+    return [
+        (now - timedelta(days=retention_days + offset)).strftime("%Y%m%d")
+        for offset in range(_SWEEP_DAYS)
+    ]
+
+
+def _stale_day_keys(now: datetime, retention_days: int) -> list[str]:
+    return [_DAY.format(day=stamp) for stamp in stale_day_stamps(now, retention_days)]
 
 
 def _text(value: Any) -> str:
@@ -197,7 +218,8 @@ class StatsStore:
                 # The hourly view needs only the totals and the global histogram.
                 if name.startswith("all|-|") or name.startswith("err|"):
                     pipe.hincrby(hour_key, name, amount)
-            pipe.expire(day_key, settings.usage_retention_days * 86400)
+            pipe.persist(day_key)
+            pipe.delete(*_stale_day_keys(now, settings.usage_retention_days))
             pipe.expire(hour_key, HOURLY_RETENTION_HOURS * 3600)
             await pipe.execute()
 
@@ -211,7 +233,8 @@ class StatsStore:
             pipe.hincrby(day_key, "all|-|rep", 1)
             pipe.hincrby(day_key, f"acct|{account_id}|rep", 1)
             pipe.hincrby(hour_key, "all|-|rep", 1)
-            pipe.expire(day_key, settings.usage_retention_days * 86400)
+            pipe.persist(day_key)
+            pipe.delete(*_stale_day_keys(now, settings.usage_retention_days))
             pipe.expire(hour_key, HOURLY_RETENTION_HOURS * 3600)
             await pipe.execute()
 

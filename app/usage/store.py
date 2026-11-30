@@ -9,7 +9,8 @@ Layout in Redis:
   ``<account_id>|<provider>|<model>|<metric>`` with metric one of ``req`` (served
   requests), ``ok`` (completed cleanly), ``pt`` / ``ct`` (prompt / completion
   tokens) and ``nu`` (requests whose provider reported no usage). The hash
-  expires after ``usage_retention_days``.
+  has no TTL (Redis would evict it under memory pressure); the day past
+  ``usage_retention_days`` is deleted instead.
 * ``usage:recent`` is a list of JSON records, newest first, trimmed to
   ``usage_recent_max``.
 
@@ -29,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.config import get_settings
-from app.usage.stats import THROTTLED_OUTCOMES, StatsStore
+from app.usage.stats import THROTTLED_OUTCOMES, StatsStore, stale_day_stamps
 
 logger = logging.getLogger("palimpsest.usage")
 
@@ -178,7 +179,13 @@ class UsageStore:
                     pipe.hincrby(key, prefix + "ct", int(completion_tokens))
                 else:
                     pipe.hincrby(key, prefix + "nu", 1)
-                pipe.expire(key, settings.usage_retention_days * 86400)
+                pipe.persist(key)
+                pipe.delete(
+                    *(
+                        _DAY_KEY.format(day=stamp)
+                        for stamp in stale_day_stamps(now, settings.usage_retention_days)
+                    )
+                )
             await pipe.execute()
         # Aggregate analytics (latency, errors, per-key, hourly) take every outcome.
         await StatsStore(self.redis).record(

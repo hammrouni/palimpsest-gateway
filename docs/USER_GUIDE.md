@@ -172,12 +172,15 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | :--- | :--- | :--- |
 | `PALIMPSEST_MAX_SESSION_ID_LENGTH` | `128` | Maximum length of a client-supplied `X-Session-ID`. |
 | `PALIMPSEST_AUTO_CREATE_SESSIONS` | `false` | Create a session for an unknown `X-Session-ID` instead of returning `404 session_not_found`. Enable for clients that mint their own conversation IDs. Sessions remain per-account. |
-| `PALIMPSEST_SESSION_TTL_HOURS` | `48` | Idle time after which a session and its history expire. 1 to 720. |
+| `PALIMPSEST_SESSION_TTL_HOURS` | `72` | Idle time after which a session and its history expire. 1 to 720. |
 | `PALIMPSEST_SESSION_MAX_EXCHANGES` | `100` | Exchanges kept per session; older ones are trimmed on write. 1 to 1000. |
 | `PALIMPSEST_SESSION_MAX_EXCHANGE_BYTES` | `65536` | Byte cap for one stored exchange. A larger prompt keeps its current turn with the content truncated, never an unbounded copy. |
+| `PALIMPSEST_LIST_PROVIDER_MODELS` | `false` | List `<provider>/<model>` in `GET /v1/models` for models served by two or more providers, so a client can pin one. |
 | `PALIMPSEST_POOL_CACHE_SECONDS` | `1` | In-process cache for the pool key list. Every registry write invalidates it; 0 disables. |
 | `PALIMPSEST_USAGE_RETENTION_DAYS` | `90` | Days of per-account, per-model token counters kept for the dashboard's Usage page. 1 to 365. |
 | `PALIMPSEST_USAGE_RECENT_MAX` | `500` | Recent-request records kept for the dashboard's Requests page. 10 to 10000. |
+| `PALIMPSEST_CALLS_RETENTION_DAYS` | `7` | Days the per-request call history (Live Flow) is kept. 1 to 90. |
+| `PALIMPSEST_CALLS_MAX` | `100000` | Hard cap on call-history records, whatever their age. 500 to 1000000. |
 | `PALIMPSEST_SESSION_LOCK_WAIT_MS` | `120000` | Total wait budget for a session turn lock before rejecting. |
 | `PALIMPSEST_SESSION_LOCK_POLL_MS` | `100` | Lock acquisition poll interval. |
 | `PALIMPSEST_VERBATIM_TURNS_N` | `4` | Recent turns kept verbatim in the failover context. Minimum 1. |
@@ -311,6 +314,12 @@ A 429 that names the model its quota belongs to (Google: `Quota exceeded for met
 
 A failure to reach the provider at all (DNS, connection refused) pauses nothing, because it says nothing about the key or the model. Models a key no longer serves never appear in the paused list.
 
+### Pinning one provider
+
+A model name is not always unique: two providers can serve the same one, with different limits, context windows and tool support. Send `<provider>/<model>` as the model, for example `groq/openai/gpt-oss-120b`, to use only that provider's keys. The bare name keeps working and spreads over every provider that serves it. A name that is served exactly as written always wins over a prefix reading. The response `model` field shows the real name, without the prefix. What the gateway learns about a model, and how supermode ranks it, is kept per provider when more than one serves the name.
+
+Set `PALIMPSEST_LIST_PROVIDER_MODELS=true` to also list `<provider>/<model>` in `GET /v1/models` for every model that two or more providers serve. Off by default, so the listing names no provider. Requests with the prefix route either way.
+
 ### Model sharing and master models
 
 Three runtime settings change which model serves a request. Change them on the dashboard **Configuration** page or with `PATCH /operator/v1/config`. All three apply from the next request.
@@ -412,7 +421,7 @@ Under the diagram, three tabs hold the history. Every table has filters and page
 - **Steps:** the individual steps (request in, sent out, answer or refusal, moves on, response) of the requests seen while the page is open, the last 500. Filter by step and by words. A request id opens the call.
 - **Keys by model:** one group per model, and in it every key that can serve that model with the key's state now (available, paused, out of quota, suspended), how many calls it took, how many were answered and failed, its success rate, the average answer time, how many are in flight, when it was last used and how the last try went. A key that can serve a model but has not been asked shows zero calls. Filter by model or key, by provider, and to the keys that were used.
 
-The call history is **kept by the gateway for every request, whether or not this page is open**, as a list of the newest `PALIMPSEST_USAGE_RECENT_MAX` calls (500 by default, the same limit as the Requests page), so the page shows what happened before you opened it. `GET /operator/v1/calls?limit=N&account_id=…` returns it, up to 1000 calls. A failed or refused request is in it too, with an empty list of tries when no provider was reached.
+The call history is **kept by the gateway for every request, whether or not this page is open**, as a list kept for `PALIMPSEST_CALLS_RETENTION_DAYS` days (7 by default) and at most `PALIMPSEST_CALLS_MAX` records, so the page shows what happened before you opened it. `GET /operator/v1/calls?limit=N&account_id=…` returns it, up to 1000 calls. A failed or refused request is in it too, with an empty list of tries when no provider was reached.
 
 The diagram and the **Steps** tab come from `GET /operator/v1/live`, polled once a second; the first poll returns the newest events and each next one only what is new (`after=<cursor>`). **Steps are recorded only while a page is open**: each poll keeps the recording on for 20 seconds, and a request checks that once when it starts. A request that began before the page opened is not drawn, though it is in **Calls**. With the page closed, the cost is one cheap check per request. At most 600 steps are kept.
 
