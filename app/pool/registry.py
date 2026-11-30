@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import re
+import time as clock
 from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -61,6 +62,27 @@ def _state_key(key_id: str) -> str:
 # SCAN walks the whole keyspace; a large COUNT keeps the round trips few. Only
 # key edits and removals scan, never the request path or the dashboard views.
 _SCAN_COUNT = 1000
+
+# One request reads the pool several times (selection, failover, learning).
+# A very short in-process snapshot removes that duplication; every write
+# invalidates it, so operators never wait for the TTL to see an edit.
+_LIST_CACHE_ATTR = "_pgw_pool_list_cache"
+
+# Atomic "mark, unless a longer exclusion is already running": PTTL is the
+# remaining life of the existing marker, so a short cooldown can never replace
+# an exhaustion that lasts until the quota resets.
+_MARK_IF_LONGER_LUA = """
+local remaining = redis.call('PTTL', KEYS[1])
+if remaining > tonumber(ARGV[1]) then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'state', ARGV[2], 'until', ARGV[3], 'since', ARGV[4])
+if ARGV[5] ~= '' then
+  redis.call('HSET', KEYS[1], 'reason', ARGV[5])
+end
+redis.call('PEXPIRE', KEYS[1], ARGV[1])
+return 1
+"""
 
 
 def _model_state_key(key_id: str, model: str) -> str:
@@ -150,6 +172,13 @@ class PoolRegistry:
     def __init__(self, redis: Redis):
         self.redis = redis
         self.secrets = get_secrets_manager()
+        self._mark_script = redis.register_script(_MARK_IF_LONGER_LUA)
+
+    # -- cache ------------------------------------------------------------
+
+    def _invalidate_list_cache(self) -> None:
+        """Drop this client's cached key list after any registry write."""
+        setattr(self.redis, _LIST_CACHE_ATTR, None)
 
     # -- CRUD ------------------------------------------------------------
 
@@ -191,6 +220,7 @@ class PoolRegistry:
             "base_url": data.base_url or "",
             "operator_id": operator_id or "",
             "last_modified_by": operator_id or "",
+            "supermode": "1" if data.supermode else "0",
             "created_at": now.isoformat(),
             "updated_at": now.isoformat(),
         }
@@ -203,6 +233,7 @@ class PoolRegistry:
         except Exception:
             await self.redis.delete(_digest_key(digest))
             raise
+        self._invalidate_list_cache()
 
         return self._to_key_record(record, KeyState.ACTIVE)
 
@@ -228,8 +259,24 @@ class PoolRegistry:
     async def list(self) -> list[KeyRecord]:
         """All records with effective state, in one pipelined batch.
 
-        Corrupt or partial records are skipped.
+        Corrupt or partial records are skipped. The result is cached for
+        ``pool_cache_seconds`` (default 1 s) and invalidated by every write, so
+        the several reads one request needs become one Redis round trip.
         """
+        ttl = get_settings().pool_cache_seconds
+        if ttl > 0:
+            cached = getattr(self.redis, _LIST_CACHE_ATTR, None)
+            if cached is not None:
+                cached_at, records = cached
+                if clock.monotonic() - cached_at < ttl:
+                    return list(records)
+        records = await self._list_uncached()
+        if ttl > 0:
+            setattr(self.redis, _LIST_CACHE_ATTR, (clock.monotonic(), records))
+        return records
+
+    async def _list_uncached(self) -> list[KeyRecord]:
+        """Read every record and its state marker in one pipelined batch."""
         key_ids = _decode_members(await self.redis.smembers(_KEYS_SET))
         if not key_ids:
             return []
@@ -288,8 +335,11 @@ class PoolRegistry:
             mapping["reset_period_hours"] = str(data.reset_period_hours)
         if "token_cap" in data.model_fields_set:
             mapping["token_cap"] = "" if data.token_cap is None else str(data.token_cap)
+        if "supermode" in data.model_fields_set:
+            mapping["supermode"] = "1" if data.supermode else "0"
         if not await self._conditional_hset(_record_key(key_id), mapping):
             raise KeyNotFoundError(key_id)
+        self._invalidate_list_cache()
         record.update(mapping)
         if "models" in mapping:
             # A removed model must not linger as "paused" in the operator views.
@@ -312,6 +362,7 @@ class PoolRegistry:
             if other.id == key_id or other.provider.value != provider:
                 continue
             if await self._conditional_hset(_record_key(other.id), {"models": models_json}):
+                self._invalidate_list_cache()
                 await self._forget_model_pauses(other.id, set(json.loads(models_json)))
 
     async def suspend(self, key_id: str, operator_id: str | None = None) -> KeyRecord:
@@ -324,6 +375,7 @@ class PoolRegistry:
         mapping = {"suspended": "1", "updated_at": now, "last_modified_by": operator_id or ""}
         if not await self._conditional_hset(_record_key(key_id), mapping):
             raise KeyNotFoundError(key_id)  # removed between read and write
+        self._invalidate_list_cache()
         record.update(mapping)
         return self._to_key_record(record, KeyState.SUSPENDED)
 
@@ -341,6 +393,7 @@ class PoolRegistry:
         mapping = {"suspended": "0", "updated_at": now, "last_modified_by": operator_id or ""}
         if not await self._conditional_hset(_record_key(key_id), mapping):
             raise KeyNotFoundError(key_id)  # removed between read and write
+        self._invalidate_list_cache()
         decoded.update(mapping)
         state = self._resolve_state(decoded, _decode_dict(raw_marker))
         return self._to_key_record(decoded, state)
@@ -356,6 +409,7 @@ class PoolRegistry:
             pipe.delete(_digest_key(digest))
         pipe.delete(_state_key(key_id))
         await pipe.execute()
+        self._invalidate_list_cache()
         async for marker in self.redis.scan_iter(match=_state_key(key_id) + ":model:*", count=_SCAN_COUNT):
             await self.redis.delete(marker)
         await clear_observed(self.redis, key_id)
@@ -377,22 +431,28 @@ class PoolRegistry:
         for r in records:
             if r.state != KeyState.SUSPENDED:
                 union.setdefault(r.provider, set()).update(r.models)
-        return {r.id: frozenset(union.get(r.provider, ()) | set(r.models)) for r in records}
+        return {r.id: frozenset(union.get(r.provider, set()) | set(r.models)) for r in records}
 
     async def routable_keys(
-        self, model: str | None = None, records: list[KeyRecord] | None = None
+        self,
+        model: str | None = None,
+        records: list[KeyRecord] | None = None,
+        provider: Provider | None = None,
     ) -> list[KeyRecord]:
         """Active keys, optionally only those serving ``model``.
 
         With a ``model``, keys cooling down for that model are left out. ``records``
-        is a key list the caller has just read, to save reading it again.
+        is a key list the caller has just read, to save reading it again. With a
+        ``provider``, only that provider's keys.
         """
         keys = records if records is not None else await self.list()
         serving = self.serving_models(keys)
         candidates = [
             k
             for k in keys
-            if k.state == KeyState.ACTIVE and (model is None or model in serving[k.id])
+            if k.state == KeyState.ACTIVE
+            and (model is None or model in serving[k.id])
+            and (provider is None or k.provider == provider)
         ]
         if model is None or not candidates:
             return candidates
@@ -402,22 +462,31 @@ class PoolRegistry:
         cooling = await pipe.execute()
         return [key for key, held in zip(candidates, cooling, strict=True) if not held]
 
-    async def next_available_at(self, model: str) -> datetime | None:
+    async def next_available_at(
+        self,
+        model: str,
+        provider: Provider | None = None,
+        records: list[KeyRecord] | None = None,
+    ) -> datetime | None:
         """When a key serving ``model`` is next expected to be routable again.
 
         The earliest end of a running cooldown or exhaustion; ``None`` if none
-        is running (for example, every serving key is suspended).
+        is running (for example, every serving key is suspended). With a
+        ``provider``, only that provider's keys count. ``records`` lets a caller
+        that has just read the pool avoid reading it again.
         """
         now = datetime.now(UTC)
         best: datetime | None = None
-        records = await self.list()
+        records = records if records is not None else await self.list()
         serving = self.serving_models(records)
         markers = [
             _state_key(record.id)
             if record.state in (KeyState.EXHAUSTED, KeyState.COOLDOWN)
             else _model_state_key(record.id, model)
             for record in records
-            if model in serving[record.id] and record.state != KeyState.SUSPENDED
+            if model in serving[record.id]
+            and record.state != KeyState.SUSPENDED
+            and (provider is None or record.provider == provider)
         ]
         if not markers:
             return None
@@ -448,7 +517,51 @@ class PoolRegistry:
         not keep a working model out of rotation. The key's own state is untouched.
         """
         _require_valid_id(key_id)
-        return bool(await self.redis.delete(_model_state_key(key_id, model)))
+        cleared = bool(await self.redis.delete(_model_state_key(key_id, model)))
+        if cleared:
+            self._invalidate_list_cache()
+        return cleared
+
+    async def model_paused_many(
+        self, pairs: list[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        """Which ``(key_id, model)`` pairs have a live pause, in one round trip.
+
+        Supermode ranks many models at once; checking each pair separately made
+        the ranking cost grow with the square of the pool.
+        """
+        unique = list(dict.fromkeys(pairs))
+        if not unique:
+            return set()
+        pipe = self.redis.pipeline(transaction=False)
+        for key_id, model in unique:
+            pipe.exists(_model_state_key(key_id, model))
+        held = await pipe.execute()
+        return {pair for pair, exists in zip(unique, held, strict=True) if exists}
+
+    async def clear_model_pauses(
+        self, model: str, provider: Provider | None = None
+    ) -> list[str]:
+        """Lift ``model``'s pause on every key that serves it; return those keys.
+
+        The operator's way out of a wrong or long pause: one click clears the
+        model everywhere it is paused (or only on one provider), instead of
+        editing each key in turn. A provider that still refuses it pauses it
+        again on the next request.
+        """
+        records = await self.list()
+        serving = self.serving_models(records)
+        cleared: list[str] = []
+        for record in records:
+            if model not in serving[record.id]:
+                continue
+            if provider is not None and record.provider != provider:
+                continue
+            if await self.redis.delete(_model_state_key(record.id, model)):
+                cleared.append(record.id)
+        if cleared:
+            self._invalidate_list_cache()
+        return cleared
 
     async def effective_state(self, key_id: str) -> KeyState:
         """The key's effective state; raises ``KeyNotFoundError`` if absent."""
@@ -604,32 +717,20 @@ class PoolRegistry:
 
         new_until = now + timedelta(seconds=ttl_seconds)
 
-        # Never shorten a live exclusion: a short cooldown must not replace an
-        # exhaustion that lasts until the quota resets.
-        marker = _decode_dict(await self.redis.hgetall(state_key))
-        if marker.get("state") and marker.get("until"):
-            try:
-                existing_until = datetime.fromisoformat(marker["until"])  # type: ignore[arg-type]
-            except ValueError:
-                existing_until = None
-            if existing_until is not None and existing_until > now and new_until < existing_until:
-                return  # keep the longer exclusion intact
-
-        since = now.isoformat()
-        until = new_until.isoformat()
-
-        pipe = self.redis.pipeline(transaction=True)
-        pipe.hset(
-            state_key,
-            mapping={
-                "state": state.value,
-                "until": until,
-                "since": since,
-                **({"reason": reason} if reason else {}),
-            },
+        # Compare-and-set in one script: two concurrent marks can no longer both
+        # read the old marker and let the shorter one win.
+        ttl_ms = max(1, math.ceil(ttl_seconds * 1000))
+        await self._mark_script(
+            keys=[state_key],
+            args=[
+                ttl_ms,
+                state.value,
+                new_until.isoformat(),
+                now.isoformat(),
+                reason or "",
+            ],
         )
-        pipe.expire(state_key, max(1, math.ceil(ttl_seconds)))
-        await pipe.execute()
+        self._invalidate_list_cache()
 
     @staticmethod
     def _resolve_state(decoded: dict[str, Any], marker: dict[str, Any]) -> KeyState:
@@ -653,6 +754,8 @@ class PoolRegistry:
             token_cap=int(decoded["token_cap"]) if decoded.get("token_cap") else None,
             label=decoded.get("label") or None,
             base_url=decoded.get("base_url") or None,
+            # Records written before the flag existed are eligible: it is opt-out.
+            supermode=decoded.get("supermode", "1") != "0",
             state=state,
             operator_id=decoded.get("operator_id") or None,
             last_modified_by=decoded.get("last_modified_by") or None,

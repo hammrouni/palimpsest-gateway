@@ -172,9 +172,16 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | :--- | :--- | :--- |
 | `PALIMPSEST_MAX_SESSION_ID_LENGTH` | `128` | Maximum length of a client-supplied `X-Session-ID`. |
 | `PALIMPSEST_AUTO_CREATE_SESSIONS` | `false` | Create a session for an unknown `X-Session-ID` instead of returning `404 session_not_found`. Enable for clients that mint their own conversation IDs. Sessions remain per-account. |
+| `PALIMPSEST_SESSION_TTL_HOURS` | `72` | Idle time after which a session and its history expire. 1 to 720. |
+| `PALIMPSEST_SESSION_MAX_EXCHANGES` | `100` | Exchanges kept per session; older ones are trimmed on write. 1 to 1000. |
+| `PALIMPSEST_SESSION_MAX_EXCHANGE_BYTES` | `65536` | Byte cap for one stored exchange. A larger prompt keeps its current turn with the content truncated, never an unbounded copy. |
+| `PALIMPSEST_LIST_PROVIDER_MODELS` | `false` | List `<provider>/<model>` in `GET /v1/models` for models served by two or more providers, so a client can pin one. |
+| `PALIMPSEST_POOL_CACHE_SECONDS` | `1` | In-process cache for the pool key list. Every registry write invalidates it; 0 disables. |
 | `PALIMPSEST_USAGE_RETENTION_DAYS` | `90` | Days of per-account, per-model token counters kept for the dashboard's Usage page. 1 to 365. |
 | `PALIMPSEST_USAGE_RECENT_MAX` | `500` | Recent-request records kept for the dashboard's Requests page. 10 to 10000. |
-| `PALIMPSEST_SESSION_LOCK_WAIT_MS` | `2000` | Total wait budget for a session turn lock before rejecting. |
+| `PALIMPSEST_CALLS_RETENTION_DAYS` | `7` | Days the per-request call history (Live Flow) is kept. 1 to 90. |
+| `PALIMPSEST_CALLS_MAX` | `100000` | Hard cap on call-history records, whatever their age. 500 to 1000000. |
+| `PALIMPSEST_SESSION_LOCK_WAIT_MS` | `120000` | Total wait budget for a session turn lock before rejecting. |
 | `PALIMPSEST_SESSION_LOCK_POLL_MS` | `100` | Lock acquisition poll interval. |
 | `PALIMPSEST_VERBATIM_TURNS_N` | `4` | Recent turns kept verbatim in the failover context. Minimum 1. |
 | `PALIMPSEST_REQUEST_LOG_PROMPTS` | `false` | Log the current turn's prompts. Stored history is never logged. |
@@ -203,6 +210,7 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | `PALIMPSEST_REQUEST_LOG_TTL_HOURS` | `24` | Lifetime of a settlement record. Minimum 1, maximum 8760. |
 | `PALIMPSEST_SETTLE_ID_TTL_SECONDS` | `300` | Settlement idempotency marker TTL. Must exceed the longest plausible request (`PROVIDER_TIMEOUT × RETRY_BUDGET`) so a long streaming settlement is never mistaken for a duplicate. |
 | `PALIMPSEST_FAILOVER_EVENT_LOG_SIZE` | `1000` | Bound on the failover-events mirror list. Minimum 1, maximum 1000000. |
+| `PALIMPSEST_FAILOVER_EVENT_RETENTION_HOURS` | `168` | Failover events older than this are pruned and no longer served. Together with the size bound, this keeps the list's read cost from growing with the age of the instance. |
 
 ## Runtime configuration
 
@@ -246,7 +254,9 @@ curl http://localhost:8000/v1/chat/completions \
 
 The gateway returns the session id in the `X-Session-ID` response header. If you omit it, one is issued and a new conversation begins.
 
-**Continuity.** The server holds history, so later turns in the same session do not need to resend earlier messages — send only the new turn. History is scoped to the authenticated account, so a session id is meaningless to any other account.
+**Continuity.** The server holds history, so later turns in the same session do not need to resend earlier messages - send only the new turn. History is scoped to the authenticated account, so a session id is meaningless to any other account.
+
+**Bounded memory.** History is a resumption buffer, not an archive. A session keeps at most `PALIMPSEST_SESSION_MAX_EXCHANGES` exchanges, each capped at `PALIMPSEST_SESSION_MAX_EXCHANGE_BYTES`, and expires after `PALIMPSEST_SESSION_TTL_HOURS` idle. A very large prompt is stored with its current turn and the content truncated rather than growing Redis without bound.
 
 **Concurrency.** Turns on one session are serialized by a per-turn lock. A turn that cannot acquire the lock within `SESSION_LOCK_WAIT_MS` is rejected with `423 session_busy` rather than queued indefinitely. Two different sessions for the same account proceed in parallel.
 
@@ -304,6 +314,12 @@ A 429 that names the model its quota belongs to (Google: `Quota exceeded for met
 
 A failure to reach the provider at all (DNS, connection refused) pauses nothing, because it says nothing about the key or the model. Models a key no longer serves never appear in the paused list.
 
+### Pinning one provider
+
+A model name is not always unique: two providers can serve the same one, with different limits, context windows and tool support. Send `<provider>/<model>` as the model, for example `groq/openai/gpt-oss-120b`, to use only that provider's keys. The bare name keeps working and spreads over every provider that serves it. A name that is served exactly as written always wins over a prefix reading. The response `model` field shows the real name, without the prefix. What the gateway learns about a model, and how supermode ranks it, is kept per provider when more than one serves the name.
+
+Set `PALIMPSEST_LIST_PROVIDER_MODELS=true` to also list `<provider>/<model>` in `GET /v1/models` for every model that two or more providers serve. Off by default, so the listing names no provider. Requests with the prefix route either way.
+
 ### Model sharing and master models
 
 Three runtime settings change which model serves a request. Change them on the dashboard **Configuration** page or with `PATCH /operator/v1/config`. All three apply from the next request.
@@ -327,10 +343,12 @@ Ask for the model `palimpsest/supermode` and the gateway picks the model for you
 
 The choice is quality first:
 
-1. Every model a non-suspended key serves is a contender.
+1. Every model a non-suspended key serves is a contender, unless every key serving it has been turned off for Supermode in *Pool Keys*.
 2. A model that cannot take this request is dropped: a context window too small for the prompt plus the reply (`max_tokens`, or 1024 when unset), no vision for a message with an image, no tool calling for a request with `tools`.
-3. The rest are ranked by quality, highest first. Equal quality goes to the model with the most capacity left: an uncapped key first, then the most remaining daily cap.
+3. The rest are ranked by quality, highest first. Equal quality goes to the model with more ready keys, then the most capacity left: an uncapped key first, then the most remaining daily cap.
 4. A model with no key ready now (all exhausted, cooling down or capped out) is skipped.
+
+A key can be marked **not** to be used in Supermode (the *Use in Supermode* box when adding or editing it, and the *Supermode* column in Pool Keys). Its models are still served when a client asks for one by name; the automatic pick just skips them. That is how to keep an expensive or experimental key as a manual fallback.
 
 The first model serves the request. The whole request, every model it moves through included, stays within twice the provider timeout, so a chain of slow models cannot hold the session for minutes. If every key of it is spent during the request, or the model turns the request down (too long, images, tools, a parameter it does not take, an upstream "bad request"), the gateway ranks again and the best model not tried yet takes over, up to `PALIMPSEST_SUPERMODE_FALLBACK_MODELS` more. The ranking is read live, so keys this request just paused are already out: when a provider's keys run out of credits, the next model comes from a provider that still has some. The response `model` field and the `X-Palimpsest-Model` header name the model that answered.
 
@@ -403,7 +421,7 @@ Under the diagram, three tabs hold the history. Every table has filters and page
 - **Steps:** the individual steps (request in, sent out, answer or refusal, moves on, response) of the requests seen while the page is open, the last 500. Filter by step and by words. A request id opens the call.
 - **Keys by model:** one group per model, and in it every key that can serve that model with the key's state now (available, paused, out of quota, suspended), how many calls it took, how many were answered and failed, its success rate, the average answer time, how many are in flight, when it was last used and how the last try went. A key that can serve a model but has not been asked shows zero calls. Filter by model or key, by provider, and to the keys that were used.
 
-The call history is **kept by the gateway for every request, whether or not this page is open**, as a list of the newest `PALIMPSEST_USAGE_RECENT_MAX` calls (500 by default, the same limit as the Requests page), so the page shows what happened before you opened it. `GET /operator/v1/calls?limit=N&account_id=…` returns it, up to 1000 calls. A failed or refused request is in it too, with an empty list of tries when no provider was reached.
+The call history is **kept by the gateway for every request, whether or not this page is open**, as a list kept for `PALIMPSEST_CALLS_RETENTION_DAYS` days (7 by default) and at most `PALIMPSEST_CALLS_MAX` records, so the page shows what happened before you opened it. `GET /operator/v1/calls?limit=N&account_id=…` returns it, up to 1000 calls. A failed or refused request is in it too, with an empty list of tries when no provider was reached.
 
 The diagram and the **Steps** tab come from `GET /operator/v1/live`, polled once a second; the first poll returns the newest events and each next one only what is new (`after=<cursor>`). **Steps are recorded only while a page is open**: each poll keeps the recording on for 20 seconds, and a request checks that once when it starts. A request that began before the page opened is not drawn, though it is in **Calls**. With the page closed, the cost is one cheap check per request. At most 600 steps are kept.
 
@@ -638,8 +656,8 @@ The key is kept in `sessionStorage` for that tab only. **Sign out** (top right) 
 | Section | What it does | API it uses |
 |---|---|---|
 | **Overview** | Headline numbers for a period against the previous one: requests, errors, tokens, active users, pool state, derived cost, firing alerts. | `/operator/v1/overview` |
-| **Pool Keys** | List provider keys with label, state, request cap, token cap, next reset and last modifier. Filter, sort, add, edit, suspend, resume or remove. Browse a provider's model list when adding or editing a key; the models a key serves show as removable chips, with *Select shown*, *Unselect shown* and *Remove all*. Key material is never shown after creation. | `/v1/operator/pool/keys` |
-| **Utilization & Failover** | A strip showing whether the master model, the per-provider masters and model sharing are ON; per-key spend, remaining quota and why a key is paused; an *Unavailable models* list; the provider's rate-limit view of a key; and the recent failover log. | `/v1/operator/pool/utilization`, `/v1/operator/pool/failover-events` |
+| **Pool Keys** | List provider keys with label, state, Supermode eligibility, request cap, token cap, next reset and last modifier. Filter, sort, add, edit, suspend, resume or remove. Browse a provider's model list when adding or editing a key; the models a key serves show as removable chips, with *Select shown*, *Unselect shown* and *Remove all*. Key material is never shown after creation. | `/v1/operator/pool/keys` |
+| **Utilization & Failover** | A strip showing whether the master model, the per-provider masters and model sharing are ON; per-key spend, remaining quota, why a key is paused, and the rate-limit headroom the provider itself reported on the key's last request; an *Unavailable models* list with a *Clear pause* action; and the recent failover log, capped by size and age. | `/v1/operator/pool/utilization`, `/v1/operator/pool/unavailable-models`, `/v1/operator/pool/failover-events` |
 | **Users** | List and manage accounts: disable, enable, delete, override a daily cap, see one user's trend, models and recent requests. | `/operator/v1/accounts` |
 | **Usage** | Tokens by account, provider and model. | `/operator/v1/usage` |
 | **Sessions** | A user's sessions, metadata only. | `/operator/v1/accounts/{id}/sessions` |
@@ -717,7 +735,7 @@ For pool-level visibility use `GET /v1/operator/pool/utilization` and `GET /v1/o
 
 ### Health
 
-`GET /healthz` returns `{"status":"ok"}` once the app is serving. In Compose this backs the container healthcheck. `GET /` lists the mounted endpoints.
+`GET /healthz` returns `{"status":"ok"}` once the app is serving. In Compose this backs the container healthcheck. `GET /readyz` additionally pings Redis: it returns `503` while Redis is unreachable or still loading, so a proxy can stop routing traffic without the container being restarted. `GET /` lists the mounted endpoints.
 
 ### Backup and restore
 

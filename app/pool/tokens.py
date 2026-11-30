@@ -22,6 +22,20 @@ logger = logging.getLogger("palimpsest.tokens")
 
 _KEEP_AFTER_WINDOW_SECONDS = 86400
 
+# Move the used counter atomically: a concurrent add_tokens either lands in the
+# old counter before the move (and is carried) or in the new one; it can never
+# be deleted between a GET and a DEL.
+_CARRY_OVER_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return 0
+end
+redis.call('INCRBY', KEYS[2], tonumber(raw))
+redis.call('EXPIREAT', KEYS[2], ARGV[1])
+redis.call('DEL', KEYS[1])
+return tonumber(raw)
+"""
+
 
 def _counter_key(key_id: str, window_start: float) -> str:
     return f"pgw:pool:key:{key_id}:tokens:{int(window_start)}"
@@ -59,15 +73,14 @@ async def carry_over(
     if int(old_start) == int(new_start):
         return
     old_key = _counter_key(before.id, old_start)
-    raw = await redis.get(old_key)
-    if raw is None:
-        return
     new_key = _counter_key(after.id, new_start)
-    async with redis.pipeline(transaction=True) as pipe:
-        pipe.incrby(new_key, int(raw))
-        pipe.expireat(new_key, int(new_end) + _KEEP_AFTER_WINDOW_SECONDS)
-        pipe.delete(old_key)
-        await pipe.execute()
+    await redis.eval(
+        _CARRY_OVER_LUA,
+        2,
+        old_key,
+        new_key,
+        int(new_end) + _KEEP_AFTER_WINDOW_SECONDS,
+    )
 
 
 async def tokens_used(redis: Any, record: KeyRecord, now: datetime | None = None) -> int:
@@ -80,3 +93,29 @@ async def tokens_used(redis: Any, record: KeyRecord, now: datetime | None = None
     except (TypeError, ValueError):
         logger.warning("corrupt token counter for key %s", record.id)
         return 0
+
+
+async def tokens_used_many(
+    redis: Any, records: list[KeyRecord], now: datetime | None = None
+) -> dict[str, int]:
+    """``tokens_used`` for every key in one pipelined read.
+
+    The utilization view draws every key; one GET per key made the page slower
+    as the pool grew, for a number that is only a display figure.
+    """
+    if not records:
+        return {}
+    now = now or datetime.now(UTC)
+    pipe = redis.pipeline(transaction=False)
+    for record in records:
+        start, _next = window_bounds(record.reset_at, record.reset_period_hours, now)
+        pipe.get(_counter_key(record.id, start))
+    raw_values = await pipe.execute()
+    out: dict[str, int] = {}
+    for record, raw in zip(records, raw_values, strict=True):
+        try:
+            out[record.id] = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            logger.warning("corrupt token counter for key %s", record.id)
+            out[record.id] = 0
+    return out

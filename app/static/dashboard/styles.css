@@ -1772,11 +1772,32 @@ h4 {
   margin: 0;
 }
 
+/* Two charts sharing an x axis: the volume, then the failures on their own
+   scale. */
+.chart-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.chart-stack > .note {
+  margin: 0;
+}
+
 .chart-svg {
   display: block;
   width: 100%;
   height: auto;
   max-width: 100%;
+}
+
+/* The heat map keeps its square cells at their own size instead of stretching
+   to the width of the panel; a wide panel just centres it. */
+.chart-svg.heatmap {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  margin-inline: auto;
 }
 
 .chart-grid {
@@ -2200,7 +2221,9 @@ h4 {
 .lf-diagram {
   display: block;
   width: 100%;
+  max-width: 1600px;
   height: auto;
+  margin-inline: auto;
   font-family: inherit;
 }
 
@@ -2381,6 +2404,24 @@ h4 {
   font-weight: 600;
   opacity: 1;
   border-color: var(--accent);
+}
+
+.lf-now-row.is-problem {
+  border-color: var(--error);
+  background: var(--error-bg);
+  opacity: 1;
+}
+
+.lf-now-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.lf-now-filter .note {
+  margin: 0;
 }
 
 .lf-now-time {

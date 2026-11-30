@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from redis.asyncio import Redis
 
 from app.config import get_settings
-from app.session.store import MAX_HISTORY_EXCHANGES, SessionStore
+from app.session.store import SessionStore
 
 
 @dataclass(frozen=True)
@@ -160,8 +160,10 @@ async def rebuild(
     n = get_settings().verbatim_turns_n
     store = SessionStore(session.redis)
     try:
+        # Only the turns this hook will use: reading the whole history to keep
+        # its last four exchanges would pull megabytes on every failover.
         stored = await store.read_recent(
-            session.account_id, session.session_id, count=MAX_HISTORY_EXCHANGES
+            session.account_id, session.session_id, count=n
         )
     except Exception:
         stored = []  # never raise into the failover loop

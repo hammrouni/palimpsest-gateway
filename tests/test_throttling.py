@@ -102,8 +102,12 @@ async def test_repeat_refusals_within_retry_after_count_once(redis):
     assert totals["throttled"] == 1
     assert totals["repeats"] == 4
     assert len(await store.recent(50)) == 1
-    # The marker lasts as long as the client was told to wait.
-    ttl = await redis.ttl(f"usage:throttled:acct:{MODEL}")
+    # The marker lasts as long as the client was told to wait. Its name hashes
+    # the model, so a client cannot mint one key per model name.
+    import hashlib
+
+    model_tag = hashlib.sha1(MODEL.encode()).hexdigest()[:16]
+    ttl = await redis.ttl(f"usage:throttled:acct:{model_tag}")
     assert 0 < ttl <= 40
 
 

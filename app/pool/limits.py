@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -117,6 +118,17 @@ _EPOCH_MS_FLOOR = 10**11
 _EPOCH_S_FLOOR = 10**9
 _ABSOLUTE_RESET_HEADERS = ("ratelimit-reset", "x-ratelimit-reset")
 _RELATIVE_RESET_HEADERS = ("ratelimit-reset-after", "x-ratelimit-reset-after", "retry-after")
+# "6m0s", "1h2m3s", "500ms": provider reset headers often use a duration.
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)")
+_DURATION_UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def _duration_seconds(value: str) -> float | None:
+    """A provider duration such as ``6m0s`` as seconds, or None."""
+    parts = _DURATION_PART.findall(value.strip().lower())
+    if not parts:
+        return None
+    return sum(float(number) * _DURATION_UNITS[unit] for number, unit in parts)
 
 
 def _number(value: str) -> float | None:
@@ -128,20 +140,34 @@ def _number(value: str) -> float | None:
 
 def _reset_instant(name: str, value: str, observed_at: datetime) -> datetime | None:
     """One reset header as a UTC instant, or None if it is not a usable number."""
+    absolute = name in _ABSOLUTE_RESET_HEADERS or "reset" in name
+    relative = name in _RELATIVE_RESET_HEADERS
+    if not absolute and not relative:
+        return None
+    # Anthropic sends an ISO timestamp; OpenAI and Groq send durations.
+    if absolute and any(mark in value for mark in ("T", ":", "Z")):
+        try:
+            moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            moment = None
+        if moment is not None:
+            return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
     number = _number(value)
-    if number is None:
-        return None
-    try:
-        if name in _ABSOLUTE_RESET_HEADERS:
-            if number > _EPOCH_MS_FLOOR:
-                return datetime.fromtimestamp(number / 1000, UTC)
-            if number > _EPOCH_S_FLOOR:
-                return datetime.fromtimestamp(number, UTC)
+    if number is not None:
+        try:
+            if absolute:
+                if number > _EPOCH_MS_FLOOR:
+                    return datetime.fromtimestamp(number / 1000, UTC)
+                if number > _EPOCH_S_FLOOR:
+                    return datetime.fromtimestamp(number, UTC)
+                return observed_at + timedelta(seconds=number)
             return observed_at + timedelta(seconds=number)
-        if name in _RELATIVE_RESET_HEADERS:
-            return observed_at + timedelta(seconds=number)
-    except (OverflowError, OSError, ValueError):
-        return None
+        except (OverflowError, OSError, ValueError):
+            return None
+    if absolute or relative:
+        seconds = _duration_seconds(value)
+        if seconds is not None:
+            return observed_at + timedelta(seconds=seconds)
     return None
 
 
@@ -178,6 +204,80 @@ def quota_blocked_until(
         return None
     latest = max(resets)
     return latest if latest > (now or datetime.now(UTC)) else None
+
+
+def _number_or_none(value: Any) -> float | None:
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def summarize_observed(observed: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What the last request's rate-limit headers say, in one small operator-facing shape.
+
+    Providers disagree on header names: OpenAI and Groq use
+    ``x-ratelimit-remaining-requests``, Anthropic ``anthropic-ratelimit-tokens-limit``.
+    The names are matched on their words, not on one provider's spelling, and any
+    field the provider did not send stays null. Numbers and timestamps only;
+    never key material or provider message text.
+    """
+    if not isinstance(observed, dict):
+        return None
+    headers = observed.get("headers")
+    if not isinstance(headers, dict) or not headers:
+        return None
+    try:
+        observed_at = datetime.fromisoformat(str(observed.get("updated_at")))
+    except (KeyError, TypeError, ValueError):
+        observed_at = datetime.now(UTC)
+    if observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=UTC)
+
+    def empty() -> dict[str, Any]:
+        return {"limit": None, "remaining": None, "reset_at": None}
+
+    summary: dict[str, Any] = {
+        "updated_at": observed_at.isoformat(),
+        "requests": empty(),
+        "tokens": empty(),
+        "retry_after_s": None,
+    }
+    for raw_name, raw_value in headers.items():
+        name = str(raw_name).lower()
+        value = str(raw_value).strip()
+        if name == "retry-after" and summary["retry_after_s"] is None:
+            seconds = _number_or_none(value)
+            if seconds is None:
+                seconds = _duration_seconds(value)
+            if seconds is not None:
+                summary["retry_after_s"] = max(0, int(seconds))
+            continue
+        if "request" in name:
+            metric = summary["requests"]
+        elif "token" in name and not any(word in name for word in ("input", "output", "cached")):
+            metric = summary["tokens"]
+        else:
+            continue
+        if "remaining" in name:
+            field = "remaining"
+        elif name.endswith("limit") or "-limit-" in name:
+            field = "limit"
+        elif "reset" in name:
+            field = "reset_at"
+        else:
+            continue
+        if metric[field] is not None:
+            continue
+        if field == "reset_at":
+            instant = _reset_instant(name, value, observed_at)
+            metric[field] = instant.isoformat() if instant is not None else None
+        else:
+            number = _number_or_none(value)
+            metric[field] = int(number) if number is not None and number >= 0 else None
+    if not any(summary[key] != empty() for key in ("requests", "tokens")) and summary["retry_after_s"] is None:
+        return None
+    return summary
 
 
 async def clear_observed(redis: Any, key_id: str) -> None:

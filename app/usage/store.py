@@ -9,7 +9,8 @@ Layout in Redis:
   ``<account_id>|<provider>|<model>|<metric>`` with metric one of ``req`` (served
   requests), ``ok`` (completed cleanly), ``pt`` / ``ct`` (prompt / completion
   tokens) and ``nu`` (requests whose provider reported no usage). The hash
-  expires after ``usage_retention_days``.
+  has no TTL (Redis would evict it under memory pressure); the day past
+  ``usage_retention_days`` is deleted instead.
 * ``usage:recent`` is a list of JSON records, newest first, trimmed to
   ``usage_recent_max``.
 
@@ -21,6 +22,7 @@ the model string.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import Coroutine
@@ -28,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.config import get_settings
-from app.usage.stats import THROTTLED_OUTCOMES, StatsStore
+from app.usage.stats import THROTTLED_OUTCOMES, StatsStore, stale_day_stamps
 
 logger = logging.getLogger("palimpsest.usage")
 
@@ -135,7 +137,10 @@ class UsageStore:
         model = model[:_MODEL_MAX]
         if outcome in THROTTLED_OUTCOMES:
             ttl = retry_after_s if retry_after_s and retry_after_s > 0 else _THROTTLE_MARK_DEFAULT_S
-            marker = _THROTTLE_MARK.format(account=account_id, model=model)
+            # Hash the model: a client rotating names must not mint one Redis
+            # key per name on an instance that has no maxmemory.
+            model_tag = hashlib.sha1(model.encode()).hexdigest()[:16]
+            marker = _THROTTLE_MARK.format(account=account_id, model=model_tag)
             first = await self.redis.set(marker, "1", nx=True, ex=min(ttl, _THROTTLE_MARK_MAX_S))
             if not first:
                 await StatsStore(self.redis).record_repeat(account_id=account_id, now=now)
@@ -174,7 +179,13 @@ class UsageStore:
                     pipe.hincrby(key, prefix + "ct", int(completion_tokens))
                 else:
                     pipe.hincrby(key, prefix + "nu", 1)
-                pipe.expire(key, settings.usage_retention_days * 86400)
+                pipe.persist(key)
+                pipe.delete(
+                    *(
+                        _DAY_KEY.format(day=stamp)
+                        for stamp in stale_day_stamps(now, settings.usage_retention_days)
+                    )
+                )
             await pipe.execute()
         # Aggregate analytics (latency, errors, per-key, hourly) take every outcome.
         await StatsStore(self.redis).record(

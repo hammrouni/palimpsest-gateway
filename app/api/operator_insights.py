@@ -419,6 +419,7 @@ async def system(request: Request, store: Store, operator: Operator) -> dict:
             "usage_recent_max": settings.usage_recent_max,
             "hourly_retention_hours": 24 * 14,
             "failover_event_log_size": settings.failover_event_log_size,
+            "failover_event_retention_hours": settings.failover_event_retention_hours,
         },
     }
 

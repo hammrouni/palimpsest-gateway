@@ -243,7 +243,7 @@ async def test_default_max_exchanges_matches_shared_constant(store):
     """The default max_exchanges is MAX_HISTORY_EXCHANGES."""
     from app.session.store import MAX_HISTORY_EXCHANGES
 
-    assert store.max_exchanges == MAX_HISTORY_EXCHANGES == 1000
+    assert store.max_exchanges == MAX_HISTORY_EXCHANGES == 100
 
 
 # -- stale session index entries are cleaned up -----------------------------
@@ -251,7 +251,7 @@ async def test_default_max_exchanges_matches_shared_constant(store):
 
 @pytest.mark.asyncio
 async def test_get_metadata_cleans_stale_index_entries(store):
-    """A stale ID in the owner's session index SET (whose session
+    """A stale ID in the owner's session index ZSET (whose session
     record has expired) is removed when get_metadata is called on a live
     session. Best-effort cleanup, non-blocking."""
     await store.create_or_claim("account1", "live-session")
@@ -259,8 +259,10 @@ async def test_get_metadata_cleans_stale_index_entries(store):
 
     index_key = store._sessions_index_key("account1")
     # Sanity: both sessions are in the index.
-    members = await store.redis.smembers(index_key)
-    assert {m.decode() if isinstance(m, bytes) else m for m in members} == {
+    def members(values):
+        return {m.decode() if isinstance(m, bytes) else m for m in values}
+
+    assert members(await store.redis.zrange(index_key, 0, -1)) == {
         "live-session",
         "stale-session",
     }
@@ -269,11 +271,12 @@ async def test_get_metadata_cleans_stale_index_entries(store):
     stale_record_key = store._session_key("account1", "stale-session")
     await store.redis.delete(stale_record_key)
 
-    # get_metadata on a live session triggers best-effort cleanup.
+    # get_metadata on a live session triggers best-effort cleanup once the
+    # sweep interval has elapsed (create_or_claim already swept).
+    await store.redis.delete("pgw:user:account1:sessions:swept")
     await store.get_metadata("account1", "live-session")
 
-    members = await store.redis.smembers(index_key)
-    assert {m.decode() if isinstance(m, bytes) else m for m in members} == {"live-session"}
+    assert members(await store.redis.zrange(index_key, 0, -1)) == {"live-session"}
 
 
 @pytest.mark.asyncio
@@ -343,3 +346,16 @@ async def test_get_metadata_handles_corrupt_turn_count(store):
     meta = await store.get_metadata("account1", "s1")
     assert meta["turn_count"] == 0
 
+
+
+def test_stored_exchanges_are_compressed_and_read_back_both_formats():
+    from app.session.store import pack_exchange, unpack_exchange
+
+    exchange = {"ts": "t", "messages": [{"role": "tool", "content": "line of output\n" * 3000}]}
+    packed = pack_exchange(exchange)
+
+    assert packed.startswith("z1:") and len(packed) < len(str(exchange)) / 5
+    assert unpack_exchange(packed) == exchange
+    assert unpack_exchange('{"ts": "t", "messages": []}') == {"ts": "t", "messages": []}
+    small = {"ts": "t", "messages": [{"role": "user", "content": "hi"}]}
+    assert not pack_exchange(small).startswith("z1:")

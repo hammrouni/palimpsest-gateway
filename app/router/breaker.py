@@ -86,7 +86,9 @@ class ProviderBreaker:
         if not state or state.get("state", "closed") == "closed":
             return False
         if state.get("state") == "half_open":
-            return False
+            # One probe is in flight: every other caller keeps treating the
+            # provider as open until that probe closes the breaker.
+            return True
         # state == "open": inside the open window, or past it.
         settings = get_settings()
         now = time.time()
@@ -109,10 +111,7 @@ class ProviderBreaker:
         settings = get_settings()
         now = time.time()
         key = _key(provider)
-        async with self.redis.pipeline(transaction=False) as pipe:
-            pipe.hgetall(key)
-            await pipe.execute()
-        # Read-modify-write via pipeline; the failover loop is bounded, so
+        # Read-modify-write with one read; the failover loop is bounded, so
         # the blast radius of a lost increment is a delayed open, not an error.
         state = await self._read(provider)
         if state.get("state") == "half_open":
@@ -141,12 +140,16 @@ class ProviderBreaker:
             await pipe.execute()
 
     async def record_success(self, provider: Any) -> None:
-        """One successful attempt; a half-open probe closes the breaker."""
+        """One successful attempt; a half-open probe closes the breaker.
+
+        A success from a request that started before the breaker tripped must
+        not close it: only the probe decides.
+        """
         key = _key(provider)
         state = await self._read(provider)
         if not state:
             return
-        if state.get("state") in ("half_open", "open"):
+        if state.get("state") == "half_open":
             async with self.redis.pipeline(transaction=False) as pipe:
                 pipe.hset(key, mapping={"state": "closed", "failures": 0, "window_start": time.time(), "opened_at": 0})
                 pipe.expire(key, _TTL_MARGIN_SECONDS)

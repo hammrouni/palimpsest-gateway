@@ -312,8 +312,10 @@ async def test_a_counter_from_the_previous_window_does_not_exclude_a_reset_key(r
 
 
 async def test_event_pages_are_complete_across_scan_chunks(redis):
+    # Recent timestamps: events older than the retention are not served at all.
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
     for i in range(450):
-        await redis.lpush(_EVENTS_KEY, json.dumps({"ts": f"2026-01-01T00:00:{i:06d}"}))
+        await redis.lpush(_EVENTS_KEY, json.dumps({"ts": f"{stamp}.{i:09d}+00:00"}))
     seen, before = [], None
     while True:
         page, before = await recent_failover_events(100, before, redis=redis)
@@ -332,13 +334,14 @@ async def test_session_index_sweep_runs_at_most_once_per_interval(redis):
     await store.create_or_claim("acc", "dead")
     await redis.delete(store._session_key("acc", "dead"))
 
+    await redis.delete("pgw:user:acc:sessions:swept")
     await store.get_metadata("acc", "live")
-    assert await redis.smembers(store._sessions_index_key("acc")) == {"live"}
+    assert set(await redis.zrange(store._sessions_index_key("acc"), 0, -1)) == {"live"}
 
     await store.create_or_claim("acc", "dead2")
     await redis.delete(store._session_key("acc", "dead2"))
     await store.get_metadata("acc", "live")  # inside the interval: no sweep
-    assert "dead2" in await redis.smembers(store._sessions_index_key("acc"))
+    assert "dead2" in set(await redis.zrange(store._sessions_index_key("acc"), 0, -1))
 
 
 async def test_last_active_operator_key_cannot_be_revoked(redis):

@@ -11,8 +11,9 @@ from datetime import UTC, datetime, timedelta
 
 from redis.asyncio import Redis
 
+from app.pool.limits import get_observed_many, summarize_observed
 from app.pool.registry import PoolRegistry
-from app.pool.tokens import tokens_used
+from app.pool.tokens import tokens_used_many
 from app.settlement.settle import (
     _event_key,
     _used_key,
@@ -61,6 +62,46 @@ async def remaining(key_id: str, *, redis: Redis) -> int | None:
     return max(0, int(record.daily_cap) - used)
 
 
+async def _used_many(redis: Redis, records: list) -> dict[str, int]:
+    """Every key's used counter in two pipelined reads, not two per key."""
+    if not records:
+        return {}
+    async with redis.pipeline(transaction=False) as pipe:
+        for record in records:
+            pipe.get(_used_key(record.id))
+            pipe.get(_used_reset_at_key(record.id))
+        raw = await pipe.execute()
+
+    now = datetime.now(UTC)
+    out: dict[str, int] = {}
+    for index, record in enumerate(records):
+        raw_used, raw_ws = raw[2 * index], raw[2 * index + 1]
+        if raw_used is None:
+            out[record.id] = 0
+            continue
+        try:
+            used = int(raw_used)
+        except (TypeError, ValueError):
+            logger.warning(
+                json.dumps({"event": "key_counter_corrupt", "key_id": record.id})
+            )
+            out[record.id] = 0
+            continue
+        if used and raw_ws is not None:
+            try:
+                stored_ws = float(raw_ws)
+            except (TypeError, ValueError):
+                out[record.id] = used
+                continue
+            window_start, _next = _window_bounds(
+                record.reset_at, record.reset_period_hours, now
+            )
+            if stored_ws < window_start:
+                used = 0
+        out[record.id] = used
+    return out
+
+
 @dataclass(frozen=True)
 class KeyUtilization:
     """Per-key utilization snapshot."""
@@ -96,8 +137,9 @@ async def utilization(*, redis: Redis) -> PoolUtilization:
     total_used_capped = 0
     any_capped = False
 
+    used_by_id = await _used_many(redis, records)
     for record in records:
-        used = await _used(redis, record.id, record)
+        used = used_by_id.get(record.id, 0)
         total_used += used
         rem: int | None
         if record.daily_cap is None:
@@ -139,6 +181,9 @@ async def utilization_view(*, redis: Redis) -> dict:
     pool_util = await utilization(redis=redis)
     states = {s.id: s for s in await registry.list_states()}
     records = {r.id: r for r in await registry.list()}
+    record_list = list(records.values())
+    tokens_used_by_id = await tokens_used_many(redis, record_list)
+    observed_limits = await get_observed_many(redis, [r.id for r in record_list])
 
     now = datetime.now(UTC)
     keys_out: list[dict] = []
@@ -174,7 +219,7 @@ async def utilization_view(*, redis: Redis) -> dict:
                 ).isoformat()
 
         token_cap = record.token_cap if record is not None else None
-        tokens_used_now = await tokens_used(redis, record) if record is not None else 0
+        tokens_used_now = tokens_used_by_id.get(ku.key_id, 0) if record is not None else 0
         total_tokens_used += tokens_used_now
         if token_cap is not None:
             total_token_cap += token_cap
@@ -206,6 +251,10 @@ async def utilization_view(*, redis: Redis) -> dict:
                     max(0, token_cap - tokens_used_now) if token_cap is not None else None
                 ),
                 "cooling_models": state_view.cooling_models if state_view else [],
+                # What the provider itself reported on the key's last request:
+                # rate-limit headroom, reset time and retry-after, or null when
+                # the provider sends no such headers yet.
+                "provider_limits": summarize_observed(observed_limits.get(ku.key_id)),
             }
         )
 

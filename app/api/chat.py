@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Annotated
 
+import anyio
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -33,6 +34,7 @@ from app.config import get_settings
 from app.context.rebuild import (
     SessionRef,
     _strip_tool_messages,
+    client_sends_history,
     first_attempt_messages,
     rebuild,
     turn_to_persist,
@@ -52,6 +54,7 @@ from app.router.master import effective_model
 from app.router.rebuild import identity_rebuild
 from app.router.supermode import is_supermode, needs_of, rank_models
 from app.router.supermode_stats import record as record_supermode
+from app.router.target import display_name
 from app.schemas.chat import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -200,11 +203,15 @@ class _Turn:
     account_id: str
     request_id: str
     settle_id: str
+    # What the client sees: the bare model name, never a provider-qualified target.
     model: str
     stream: bool
     started: float
     redis: object
     session_store: SessionStore
+    # What the router is asked for: ``model``, or ``<provider>/<model>`` when a
+    # supermode pick or a client pinned one provider. Defaults to ``model``.
+    routing_model: str = ""
     session_id: str | None = None
     # Provider-reported usage; None until known (or if never reported).
     prompt_tokens: int | None = None
@@ -224,6 +231,8 @@ class _Turn:
     # Supermode statistics: the model first picked and each move to another one.
     picked: str | None = None
     hops: list[dict] = field(default_factory=list)
+    # Why a request was refused before any provider call (which keys were held back).
+    note: str | None = None
     # The Live Flow page is open: send it what this request does, as it happens.
     live: bool = False
     # For the call history: what the client asked for and how it was routed.
@@ -233,6 +242,13 @@ class _Turn:
     started_wall: float = field(default_factory=time.time)
     # When the whole request, every model of a supermode request included, must be over.
     deadline: float = field(default_factory=lambda: time.monotonic() + get_settings().provider_timeout * 2)
+    # The ASGI request state, so an error raised after this turn logged itself is
+    # not recorded a second time by the global exception handler.
+    request_state: object | None = None
+
+    def __post_init__(self) -> None:
+        if not self.routing_model:
+            self.routing_model = self.model
 
     def latency_ms(self) -> int:
         return int((time.monotonic() - self.started) * 1000)
@@ -259,6 +275,9 @@ class _Turn:
         messages: list[dict] | None = None,
     ) -> None:
         """One request-log record and one usage record per terminal outcome."""
+        # From here on this request has been recorded, whatever the handler sees.
+        if self.request_state is not None:
+            self.request_state.usage_recorded = True
         attempts = trace.attempts if trace is not None else ()
         self.emit({
             "kind": "done", "status_code": status_code, "outcome": outcome,
@@ -336,18 +355,25 @@ class _Turn:
                         "ok": a.outcome == "success",
                         "status_code": a.status_code,
                         "classification": a.classification,
+                        "reason": a.reason,
+                        "detail": a.detail,
                         "ms": a.ms,
                     }
                     for a in attempts
                     if a.outcome != "skipped"
                 ],
                 "hops": self.hops,
+                "note": self.note,
             },
         )
 
     async def _record_supermode(self, status_code: int, outcome: str, attempts: tuple) -> None:
         """Supermode statistics: what was picked, who answered, where it moved on."""
-        served = self.model if outcome in SERVED_OUTCOMES and status_code < 400 else None
+        served = (
+            self.routing_model
+            if outcome in SERVED_OUTCOMES and status_code < 400
+            else None
+        )
         needs = self.needs
         await record_supermode(
             self.redis,
@@ -432,7 +458,7 @@ class _Turn:
         Returns False when a quiet settlement failed.
         """
         try:
-            await settle(
+            result = await settle(
                 SettlementInput(
                     request_id=self.settle_id,
                     account_id=self.account_id,
@@ -445,7 +471,7 @@ class _Turn:
                 ),
                 redis=self.redis,
             )
-            return True
+            return result.settled
         except Exception:
             if not quiet:
                 raise
@@ -496,6 +522,25 @@ def _seconds_until(moment: datetime | None) -> int | None:
         return None
     seconds = math.ceil((moment - datetime.now(UTC)).total_seconds())
     return max(1, seconds)
+
+
+async def _refusal_note(registry: PoolRegistry, model: str) -> str | None:
+    """Which keys are held back for ``model`` and why, for the call history."""
+    try:
+        names = {model, await display_name(registry, model)}
+        parts: list[str] = []
+        for view in await registry.list_states():
+            held = [c for c in view.cooling_models if c.get("model") in names]
+            if view.state.value != "active" and view.reason:
+                parts.append(f"{view.provider.value} {view.id[-6:]}: key {view.reason}")
+            for entry in held:
+                left = int(entry.get("seconds_remaining") or 0)
+                parts.append(
+                    f"{view.provider.value} {view.id[-6:]}: model {entry.get('reason') or 'paused'} {left}s"
+                )
+        return "; ".join(parts)[:400] or None
+    except Exception:
+        return None
 
 
 async def _admit(turn: _Turn) -> None:
@@ -549,6 +594,7 @@ async def _bind_session(turn: _Turn, x_session_id: str | None) -> dict | None:
 
     if not valid_session_id(x_session_id):
         await refund(turn.account_id, redis=turn.redis)
+        turn.log(422, "rejected_422")
         raise turn.error(
             GatewayError(
                 message="Invalid session ID format",
@@ -594,9 +640,11 @@ async def _assemble(
             )
 
         current_messages = [_message_dict(m) for m in request.messages]
+        # A client that resends its own history does not need the stored copy,
+        # and reading it just to discard it can pull megabytes per turn.
         exchanges = (
             await store.read_recent(turn.account_id, turn.session_id)
-            if request.use_history
+            if request.use_history and not client_sends_history(current_messages)
             else []
         )
         provider_messages = first_attempt_messages(
@@ -693,9 +741,9 @@ async def _run_failover(
     earlier: tuple = ()
     tried: list[str] = []
     refused_request: list[str] = []
-    model = turn.model
+    model = turn.routing_model
     while True:
-        turn.model = model
+        turn.routing_model = model
         tried.append(model)
         try:
             result, trace = await execute_with_failover(
@@ -721,10 +769,11 @@ async def _run_failover(
                 turn.hops.append({"from": model, "to": following, "cause": "exhausted"})
                 turn.emit({"kind": "hop", **turn.hops[-1]})
                 model = following
+                turn.model = await display_name(PoolRegistry(turn.redis), following)
                 continue
             if exc.trace is not None:
                 exc.trace = replace(exc.trace, attempts=earlier)
-            rendered = turn.error(render_exhausted(exc, model=model))
+            rendered = turn.error(render_exhausted(exc, model=turn.model))
             if exc.trace is not None:
                 await turn.settle(exc.trace, rendered.status_code, quiet=True)
             outcome = "exhausted_429" if rendered.status_code == 429 else "exhausted_503"
@@ -750,6 +799,7 @@ async def _run_failover(
                 turn.hops.append({"from": model, "to": following, "cause": cause})
                 turn.emit({"kind": "hop", **turn.hops[-1]})
                 model = following
+                turn.model = await display_name(PoolRegistry(turn.redis), following)
                 continue
         if earlier:
             trace = replace(trace, attempts=(*earlier, *trace.attempts))
@@ -811,8 +861,10 @@ async def _stream_chunks(
     """Relay an established provider stream as SSE.
 
     A failure while reading chunks is a mid-stream failure: one SSE error
-    event, then a stop, with no ``[DONE]`` and no retry. The session lock is
-    released however the stream ends, client disconnect included.
+    event, then a stop, with no ``[DONE]`` and no retry. Persistence,
+    settlement and the lock release run under a shielded scope: a client that
+    disconnects (an OpenAI SDK closes as soon as it sees ``[DONE]``) must not
+    drop a completed turn or leave the session locked.
     """
     turn.stream_started = True
     chat_id = generate_chat_id()
@@ -835,6 +887,8 @@ async def _stream_chunks(
                     )
                     content += piece
                     _merge_tool_calls(tool_calls, deltas)
+                    if turn.first_chunk_ms is None:
+                        turn.first_chunk_ms = turn.latency_ms()
                 yield f"data: {json.dumps(_client_chunk(chunk, turn.model, chat_id))}\n\n"
         except Exception as exc:
             # The client gets a generic error; the cause (type and status,
@@ -846,13 +900,19 @@ async def _stream_chunks(
                 turn.request_id,
                 stream_error,
                 stream_status,
-                redact(str(getattr(exc, "message", exc)))[:300],
+                " ".join(redact(str(getattr(exc, "message", exc))).split())[:300],
             )
             finalized = True
             # Use the actual provider status code if available, otherwise 502
             settle_status = stream_status if stream_status and stream_status >= 400 else 502
-            await turn.settle(trace, settle_status, quiet=True)
-            turn.log(settle_status, "stream_interrupted", trace=trace, messages=current_messages)
+            with anyio.CancelScope(shield=True):
+                await turn.settle(trace, settle_status, quiet=True)
+                turn.log(
+                    settle_status,
+                    "stream_interrupted",
+                    trace=trace,
+                    messages=current_messages,
+                )
             error = {
                 "error": {
                     "type": "api_error",
@@ -864,9 +924,6 @@ async def _stream_chunks(
             yield f"data: {json.dumps(error)}\n\n"
             return
 
-        # [DONE] is final for the client; a later persistence or settlement
-        # failure shows only in the logged outcome.
-        yield "data: [DONE]\n\n"
         assistant_message: dict = {
             "role": "assistant",
             "content": content or (None if tool_calls else ""),
@@ -875,27 +932,37 @@ async def _stream_chunks(
             assistant_message["tool_calls"] = [
                 tool_calls[i] for i in sorted(tool_calls)
             ]
-        persisted = await _persist(turn, current_messages, assistant_message)
-        # A consumed provider call is always settled, even if persistence failed.
-        settled = await turn.settle(trace, 200, quiet=True)
-
-        finalized = True
-        turn.log(
-            200,
-            "success" if persisted and settled else "success_persist_failed",
-            trace=trace,
-            messages=current_messages if persisted else None,
-        )
+        # Finish the turn before telling the client it is done: a disconnect
+        # right after ``[DONE]`` must not lose the exchange, the settlement or
+        # the session lock.
+        with anyio.CancelScope(shield=True):
+            persisted = await _persist(turn, current_messages, assistant_message)
+            # A consumed provider call is always settled, even if persistence failed.
+            settled = await turn.settle(trace, 200, quiet=True)
+            finalized = True
+            turn.log(
+                200,
+                "success" if persisted and settled else "success_persist_failed",
+                trace=trace,
+                messages=current_messages if persisted else None,
+            )
+            await release_turn_lock(turn_lock)
+        yield "data: [DONE]\n\n"
     except (GeneratorExit, asyncio.CancelledError):
-        # Client disconnect after the provider call: still meter and log it.
-        # Shielded so a pending cancellation cannot interrupt settlement.
+        # Client disconnect after the provider call: still persist the partial
+        # turn (if any) and meter it. Shielded so the cancellation cannot
+        # interrupt the writes.
         if not finalized:
             finalized = True
-            await asyncio.shield(turn.settle(trace, 200, quiet=True))
-            turn.log(200, "stream_interrupted", trace=trace, messages=current_messages)
+            with anyio.CancelScope(shield=True):
+                await turn.settle(trace, 200, quiet=True)
+                turn.log(
+                    200, "stream_interrupted", trace=trace, messages=current_messages
+                )
         raise
     finally:
-        await release_turn_lock(turn_lock)
+        with anyio.CancelScope(shield=True):
+            await release_turn_lock(turn_lock)
 
 
 class _TurnStreamingResponse(StreamingResponse):
@@ -927,11 +994,16 @@ def _stream_response(
     body = _stream_chunks(turn, result, trace, current_messages, turn_lock)
 
     async def on_close() -> None:
-        await body.aclose()  # runs the generator's own cleanup if it is suspended
-        if not turn.stream_started:
-            await asyncio.shield(turn.settle(trace, 200, quiet=True))
-            turn.log(200, "stream_interrupted", trace=trace, messages=current_messages)
-            await release_turn_lock(turn_lock)
+        # The response is already leaving Starlette's task group: shield the
+        # cleanup so a disconnect cannot cancel it half-way.
+        with anyio.CancelScope(shield=True):
+            await body.aclose()  # runs the generator's own cleanup if suspended
+            if not turn.stream_started:
+                await turn.settle(trace, 200, quiet=True)
+                turn.log(
+                    200, "stream_interrupted", trace=trace, messages=current_messages
+                )
+                await release_turn_lock(turn_lock)
 
     return _TurnStreamingResponse(
         body, on_close, media_type="text/event-stream", headers=turn.headers()
@@ -972,6 +1044,10 @@ async def chat_completions(
     """
     # A valid client X-Request-ID is echoed but never used as the settlement
     # idempotency key, so a reused ID cannot look like a duplicate settlement.
+    # Marked before anything can fail: the exception handlers use this to bill a
+    # failure that never reached the request logging below.
+    http_request.state.started = time.monotonic()
+    http_request.state.requested_model = request.model
     requested_model = request.model
     served_model = await effective_model(PoolRegistry(store.redis), request.model)
     if served_model != request.model:
@@ -994,11 +1070,17 @@ async def chat_completions(
         else new_id()
     )
     settle_id = new_id() if request_id == x_request_id else request_id
+    # The router may need a provider-qualified target; the client never sees it.
+    routing_model = request.model
+    display_model = (
+        await display_name(PoolRegistry(store.redis), picked) if picked else routing_model
+    )
     turn = _Turn(
         account_id=account["id"],
         request_id=request_id,
         settle_id=settle_id,
-        model=request.model,
+        model=display_model,
+        routing_model=routing_model,
         stream=request.stream,
         started=time.monotonic(),
         redis=store.redis,
@@ -1010,6 +1092,7 @@ async def chat_completions(
         requested=requested_model[:120],
         routed_by="supermode" if supermode else ("master" if served_model != requested_model else None),
         tools=bool(request.tools),
+        request_state=http_request.state,
     )
 
     turn.emit({
@@ -1019,31 +1102,58 @@ async def chat_completions(
     })
 
     await _admit(turn)
-    metadata = await _bind_session(turn, x_session_id)
 
-    # No key can serve the model right now: answer before the session lock and
-    # history read, and give the admission back, so a client retrying through a
-    # rate-limit wait costs neither quota nor work.
-    refusal = await capacity_refusal(PoolRegistry(store.redis), request.model)
-    if refusal is not None:
-        await refund(turn.account_id, redis=turn.redis)
-        rendered = turn.error(render_exhausted(refusal, model=request.model))
-        turn.log(rendered.status_code, "exhausted_429", trace=refusal.trace)
-        raise rendered
-
-    settings = get_settings()
     try:
-        turn_lock = await acquire_turn_lock(
-            store.redis,
-            turn.account_id,
-            turn.session_id,
-            wait_ms=settings.session_lock_wait_ms,
-            poll_ms=settings.session_lock_poll_ms,
-        )
-    except SessionBusy as busy:
+        metadata = await _bind_session(turn, x_session_id)
+
+        # No key can serve the model right now: answer before the session lock
+        # and history read, and give the admission back, so a client retrying
+        # through a rate-limit wait costs neither quota nor work.
+        refusal = await capacity_refusal(PoolRegistry(store.redis), request.model)
+        if refusal is not None:
+            await refund(turn.account_id, redis=turn.redis)
+            turn.note = await _refusal_note(
+                PoolRegistry(store.redis), turn.routing_model
+            )
+            rendered = turn.error(
+                render_exhausted(refusal, model=turn.model)
+            )
+            turn.log(rendered.status_code, "exhausted_429", trace=refusal.trace)
+            raise rendered
+
+        settings = get_settings()
+        try:
+            turn_lock = await acquire_turn_lock(
+                store.redis,
+                turn.account_id,
+                turn.session_id,
+                wait_ms=settings.session_lock_wait_ms,
+                poll_ms=settings.session_lock_poll_ms,
+            )
+        except SessionBusy as busy:
+            await refund(turn.account_id, redis=turn.redis)
+            turn.log(423, "busy_423")
+            return _busy_response(turn, busy)
+    except GatewayError:
+        # Already refunded and logged by the path that raised it.
+        raise
+    except Exception as err:
+        # A Redis fault between admission and the lock: give the unit back and
+        # record the request instead of losing both behind a generic 500.
         await refund(turn.account_id, redis=turn.redis)
-        turn.log(423, "busy_423")
-        return _busy_response(turn, busy)
+        turn.log(503, "error_5xx")
+        logger.error(
+            "pre-provider phase failed for request_id=%s", turn.request_id,
+            exc_info=True,
+        )
+        raise turn.error(
+            GatewayError(
+                message="Service temporarily unavailable.",
+                status_code=503,
+                error_type="api_error",
+                code="service_unavailable",
+            )
+        ) from err
 
     handed_to_stream = False
     try:

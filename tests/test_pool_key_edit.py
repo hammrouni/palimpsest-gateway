@@ -71,6 +71,45 @@ async def test_daily_cap_set_changed_and_cleared_with_null(client, redis, header
 
 
 @pytest.mark.asyncio
+async def test_supermode_flag_is_saved_and_returned(client, redis, headers):
+    """Unticking "Use in Supermode" must survive the save.
+
+    The flag is stored, but a response that drops it makes the dashboard draw the
+    key as "On" again the moment it is saved, so the operator's change is lost.
+    """
+    key_id = await _key(redis)
+
+    turned_off = await client.patch(f"{BASE}/{key_id}", headers=headers, json={"supermode": False})
+    assert turned_off.status_code == 200
+    assert turned_off.json()["supermode"] is False
+
+    # Still off when the key is read back, and when the table's list is drawn.
+    assert (await client.get(f"{BASE}/{key_id}", headers=headers)).json()["supermode"] is False
+    listed = (await client.get(BASE, headers=headers)).json()
+    assert [row["supermode"] for row in listed] == [False]
+
+    # And it can be turned back on.
+    turned_on = await client.patch(f"{BASE}/{key_id}", headers=headers, json={"supermode": True})
+    assert turned_on.json()["supermode"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_new_key_can_be_added_with_supermode_off(client, redis, headers):
+    body = {
+        "provider": "openrouter",
+        "models": ["a"],
+        "key": "sk-or-material",
+        "supermode": False,
+    }
+
+    created = await client.post(BASE, json=body, headers=headers)
+
+    assert created.status_code == 201
+    assert created.json()["supermode"] is False
+    assert (await PoolRegistry(redis).get(created.json()["id"])).supermode is False
+
+
+@pytest.mark.asyncio
 async def test_edit_keeps_state_and_never_exposes_material(client, redis, headers):
     key_id = await _key(redis)
     await PoolRegistry(redis).suspend(key_id)

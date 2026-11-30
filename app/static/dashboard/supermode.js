@@ -23,7 +23,9 @@ const SUPERMODE_DROPPED = {
   context: 'Prompt too long for it',
   vision: 'No image support',
   tools: 'No tool support',
+  never_worked: 'Never answered, only failures',
   no_key_ready: 'No key ready',
+  supermode_off: 'Keys turned off for supermode',
 };
 
 /* Why a request moved from one model to the next. */
@@ -51,7 +53,8 @@ function smSteps(config) {
     ['A request names the model', 'A client asks for ' + SUPERMODE_NAME + ' instead of a real model. Nothing else changes for the client: same endpoint, same format.'],
     ['The gateway reads what it needs', 'It estimates the prompt size plus the room for the reply, and whether the request carries images or tools. No provider is called to find out.'],
     ['Models that cannot serve are dropped', 'A model is out if its context window is too small, if it cannot read images or call tools when the request needs them, or if none of its keys is ready (paused, spent, throttled).'],
-    ['The rest are ranked, quality first', 'Each model has a score: its quality tier minus penalties for failing often, for a recent rate limit, or for refusing a request another model served. A tie goes to the model with the most capacity left.'],
+    ['The rest are ranked, quality first', 'Each model has a score: its quality tier minus penalties for failing often, for a recent rate limit, or for refusing a request another model served. A tie goes to the model with more ready keys, then the most capacity left.'],
+    ['Keys can opt out', 'A key in Pool Keys can be marked not to be used in Supermode. Its models are still served when a client asks for them by name, but the automatic pick skips them.'],
     ['The best one serves the request', 'Its keys are tried by the usual failover. If every key of the model fails, the gateway ranks again with the live state and moves to the next best model, up to ' + config.fallback_models + ' more.'],
     ['It learns from the answer', 'Each answer teaches the gateway: context sizes that work or fail, vision and tool support, how reliable a model is, and a requests-per-minute limit for keys whose provider gives none.'],
   ];
@@ -71,7 +74,7 @@ function smScoreRules(config) {
     ['Failure rate', '− up to 20', 'Once a model has 5 requests of history: 20 points times its share of provider-side failures. Network faults on the gateway side do not count.'],
     ['Recent rate limit', '− 5', 'For 2 minutes after the model got a 429.'],
     ['Refused a request', '− 30', 'For 30 minutes after it turned down a request that another model then served.'],
-    ['Same score', 'tie-break', 'The model with an uncapped key first, then the most remaining daily cap, then the name.'],
+    ['Same score', 'tie-break', 'More ready keys first, then an uncapped key, then the most remaining daily cap, then the name.'],
   ];
   return dataTable(
     [

@@ -231,6 +231,9 @@ async def test_markers_reappear_after_ttl_expiry(
 
         future = time_module.time() + 100
         monkeypatch.setattr(time_module, "time", lambda: future)
+        # A state marker that expires is invisible until the 1 s snapshot
+        # refreshes; this test is about Redis TTL, not the cache.
+        registry._invalidate_list_cache()
 
         candidates = await select_candidates(registry, model="gpt-4o-mini")
         assert [c.key_id for c in candidates] == [high, low]

@@ -105,6 +105,9 @@ async def settle(inp: SettlementInput, *, redis: Redis) -> SettlementResult:
     try:
         settled_key, chain = _attribution(inp.trace)
         delta = _delta(inp.reported_cost) if settled_key is not None else 0
+        # One clock reading for the window math and the script, so a request
+        # settled exactly on a reset boundary cannot use two different days.
+        now_dt = _now()
 
         daily_cap = -1.0
         window_start = 0.0
@@ -121,7 +124,7 @@ async def settle(inp: SettlementInput, *, redis: Redis) -> SettlementResult:
             else:
                 daily_cap = -1.0 if record.daily_cap is None else float(record.daily_cap)
                 window_start, next_reset = _window_bounds(
-                    record.reset_at, record.reset_period_hours, _now()
+                    record.reset_at, record.reset_period_hours, now_dt
                 )
 
         event_base = {
@@ -143,7 +146,6 @@ async def settle(inp: SettlementInput, *, redis: Redis) -> SettlementResult:
         event_if_not_settled = {**event_base, "settled_key": None, "settled": 0}
 
         script = redis.register_script(_LUA_SRC)
-        now_dt = _now()
         now = now_dt.timestamp()
         moved, new_used = await script(
             keys=[

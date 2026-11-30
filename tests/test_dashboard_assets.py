@@ -157,6 +157,34 @@ def test_signed_out_guards_are_in_place():
     assert create.index("showIssuedKey(created);") < create.index("await loadAccounts();")
 
 
+def test_charts_and_the_live_diagram_are_drawn_at_their_real_pixel_width():
+    """Regression: a fixed viewBox inside a 100%-wide SVG scaled the axis text and
+    the live diagram with the window. On a wide screen the labels grew and the
+    chart grew past the panel, so the charts were unreadable or cut off."""
+    insights = (JS.parent / "insights.js").read_text(encoding="utf-8")
+    live = (JS.parent / "live.js").read_text(encoding="utf-8")
+    trend = insights[insights.index("function trendChart(") : insights.index("/* Latency histogram")]
+    assert "chartMount(box, paint)" in trend
+    assert "svg.setAttribute('viewBox', '0 0 ' + width" in trend
+    assert "box.clientWidth" in insights
+    assert "function liveMeasure()" in live
+    assert "liveMeasure();" in live
+    assert "'Traffic, last two minutes'" in live
+
+
+def test_errors_are_drawn_on_their_own_scale():
+    """Regression: requests, errors and throttled shared one y axis. A few hundred
+    errors next to thousands of requests drew a flat line on zero, so the chart
+    looked like there were no errors while the request log had them."""
+    insights = (JS.parent / "insights.js").read_text(encoding="utf-8")
+    assert "function trafficCharts(" in insights
+    assert "trafficSeries(" not in insights
+    charts = insights[insights.index("function trafficCharts(") : insights.index("function drawOverview(")]
+    assert "failedTries" in charts
+    assert "palette: [4, 1, 2]" in charts
+    assert "xLabels: false" in charts
+
+
 def test_every_page_uses_the_shared_frame_and_in_page_dialogs():
     """Actions sit in the same header slot on every page; forms and confirmations
     open in the shared dialog rather than below the fold or as browser pop-ups."""

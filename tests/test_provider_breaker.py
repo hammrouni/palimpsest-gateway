@@ -29,10 +29,29 @@ async def test_opens_after_threshold_failures(breaker: ProviderBreaker):
     assert state["state"] == "open"
 
 
-async def test_success_resets(breaker: ProviderBreaker):
+async def test_success_while_open_does_not_close(breaker: ProviderBreaker):
+    """A straggler success must not resurrect a provider that is still open."""
     for _ in range(5):
         await breaker.record_failure(Provider.OPENAI)
     assert await breaker.is_open(Provider.OPENAI) is True
+    await breaker.record_success(Provider.OPENAI)
+    assert await breaker.is_open(Provider.OPENAI) is True
+
+
+async def test_half_open_is_single_flight_and_probe_closes(
+    breaker: ProviderBreaker, fake_redis: FakeRedis
+):
+    """One probe is allowed; everyone else stays blocked until it succeeds."""
+    import time
+
+    for _ in range(5):
+        await breaker.record_failure(Provider.OPENAI)
+    # Age the open window so the next caller wins the probe.
+    await fake_redis.hset(
+        "pgw:provider:breaker:openai", "opened_at", time.time() - 3600
+    )
+    assert await breaker.is_open(Provider.OPENAI) is False  # the probe
+    assert await breaker.is_open(Provider.OPENAI) is True  # everyone else
     await breaker.record_success(Provider.OPENAI)
     assert await breaker.is_open(Provider.OPENAI) is False
 

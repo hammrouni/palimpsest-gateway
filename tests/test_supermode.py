@@ -6,10 +6,17 @@ from httpx import ASGITransport, AsyncClient
 import app.router.failover as failover_module
 from app.config import get_settings
 from app.main import app
-from app.pool.models import KeyCreate, Provider
+from app.pool.models import KeyCreate, KeyUpdate, Provider
 from app.pool.registry import PoolRegistry
 from app.provider.adapter import AttemptResult, ProviderAttemptError
-from app.router.supermode import Needs, is_supermode, needs_of, rank_models
+from app.router.selection import select_candidates
+from app.router.supermode import (
+    Needs,
+    explain_ranking,
+    is_supermode,
+    needs_of,
+    rank_models,
+)
 from app.router.supermode_profiles import UNKNOWN, profile_for
 from app.schemas.chat import ChatCompletionRequest
 from app.store.redis_store import RedisStore
@@ -127,6 +134,52 @@ async def test_operator_quality_override_wins(redis, monkeypatch):
     ranked = await rank_models(PoolRegistry(redis), _SMALL, limit=10)
 
     assert ranked[0] == "my-finetune"
+
+
+@pytest.mark.asyncio
+async def test_a_key_can_be_turned_off_for_supermode_only(redis):
+    """Opting a key out hides its models from the pick, but direct requests still use it."""
+    registry = PoolRegistry(redis)
+    off = await _key(redis, Provider.ANTHROPIC, ["claude-opus-4-1"], "a")
+    await _key(redis, Provider.OPENAI, ["gpt-4o"], "o")
+
+    assert (await rank_models(registry, _SMALL, limit=10))[0] == "claude-opus-4-1"
+    await registry.update(off.id, KeyUpdate(supermode=False))
+
+    assert await rank_models(registry, _SMALL, limit=10) == ["gpt-4o"]
+    rows = {row.model: row for row in await explain_ranking(registry, _SMALL)}
+    assert rows["claude-opus-4-1"].reason == "supermode_off"
+    # A client that names the model still reaches the key: only supermode opted out.
+    assert await select_candidates(registry, "claude-opus-4-1") != []
+
+
+@pytest.mark.asyncio
+async def test_turning_a_key_off_from_the_api_takes_it_out_of_the_pick(client, redis):
+    """The dashboard's switch must really change what supermode picks.
+
+    The flag is stored, but a response that drops it makes the edit look like it
+    worked while the key stays in the rotation.
+    """
+    from app.store.operator import OperatorStore
+
+    headers = {"Authorization": f"Bearer {(await OperatorStore(redis).create_key())['key']}"}
+    off = await _key(redis, Provider.ANTHROPIC, ["claude-opus-4-1"], "a")
+    await _key(redis, Provider.OPENAI, ["gpt-4o"], "o")
+    registry = PoolRegistry(redis)
+
+    assert (await rank_models(registry, _SMALL, limit=10))[0] == "claude-opus-4-1"
+
+    resp = await client.patch(
+        f"/v1/operator/pool/keys/{off.id}", headers=headers, json={"supermode": False}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["supermode"] is False
+
+    assert await rank_models(registry, _SMALL, limit=10) == ["gpt-4o"]
+    rows = {row.model: row for row in await explain_ranking(registry, _SMALL)}
+    assert rows["claude-opus-4-1"].reason == "supermode_off"
+    # A client that names the model still reaches the key: only supermode opted out.
+    assert await select_candidates(registry, "claude-opus-4-1") != []
 
 
 @pytest.mark.asyncio

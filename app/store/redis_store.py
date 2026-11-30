@@ -1,5 +1,6 @@
 """User-realm store: accounts and their API keys."""
 import logging
+import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -8,6 +9,18 @@ from redis.asyncio import Redis
 
 from app.core.crypto import hash_key, prefix_of
 from app.core.ids import new_id
+
+# A successful request used to write this timestamp twice (EXISTS + HSET). The
+# value only feeds a "last used" column, so one write a minute per key is
+# plenty; the conditional script still refuses to recreate a deleted hash.
+_LAST_USED_MIN_INTERVAL = 60.0
+_LAST_USED_LUA = """
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  redis.call('HSET', KEYS[1], 'last_used_at', ARGV[1])
+  return 1
+end
+return 0
+"""
 
 
 def _is_valid_id(value: str) -> bool:
@@ -42,6 +55,7 @@ class RedisStore:
             redis: Async Redis client
         """
         self.redis = redis
+        self._last_used_written: dict[str, float] = {}
 
     def _decode_dict(self, data: dict[Any, Any]) -> dict[str, Any]:
         """Decode Redis response (handles bytes from fakeredis).
@@ -391,19 +405,23 @@ class RedisStore:
     async def update_key_last_used(self, key_id: str) -> None:
         """Update last_used_at (best-effort, must not fail request).
 
+        Throttled per key: the column is informational and this runs on every
+        authenticated request.
+
         Args:
             key_id: Key UUID
         """
         try:
-            record_key = f"pgw:user:api_key:{key_id}"
-            # hset on a vanished record would recreate a partial hash (no id/prefix/status).
-            if not await self.redis.exists(record_key):
+            now_mono = time.monotonic()
+            last = self._last_used_written.get(key_id)
+            if last is not None and now_mono - last < _LAST_USED_MIN_INTERVAL:
                 return
-            now = datetime.now(UTC).isoformat()
-            await self.redis.hset(
-                record_key,
-                "last_used_at",
-                now,
+            record_key = f"pgw:user:api_key:{key_id}"
+            # Conditional in one script: a write racing a delete can never
+            # recreate a partial hash (no id/prefix/status).
+            await self.redis.eval(
+                _LAST_USED_LUA, 1, record_key, datetime.now(UTC).isoformat()
             )
+            self._last_used_written[key_id] = now_mono
         except Exception:
             logging.getLogger("palimpsest.store").debug("last_used_at update failed", exc_info=True)

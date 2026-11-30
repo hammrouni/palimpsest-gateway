@@ -8,15 +8,30 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from redis.asyncio import Redis
+
+from app.config import get_settings
 
 logger = logging.getLogger("palimpsest.pool.events")
 
 _EVENTS_KEY = "pgw:pool:failover_events"
+# One process prunes at a time, and at most this often: the list is newest-first,
+# so only its tail can be old, and a scan of a few hundred entries is cheap.
+_PRUNE_MARK = "pgw:pool:failover_events:pruned"
+_PRUNE_EVERY_SECONDS = 300
 
 _last_ts_ns = 0
+
+
+def _retention_cutoff(now: datetime | None = None) -> str:
+    """The oldest timestamp still served, in the same sortable format as ``ts``."""
+    now = now or datetime.now(UTC)
+    hours = get_settings().failover_event_retention_hours
+    moment = now - timedelta(hours=hours)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S") + f".{moment.microsecond * 1000:09d}+00:00"
+
 
 
 def _monotonic_ts() -> str:
@@ -72,18 +87,57 @@ def build_failover_event(
 
 
 async def append_failover_event(record: dict, *, redis: Redis, max_size: int) -> None:
-    """Push one event onto the newest-first, bounded list. Never raises."""
+    """Push one event onto the newest-first, bounded list. Never raises.
+
+    The list is capped by size and, at most every few minutes, by age: history
+    from months ago is not worth a slower read on every page open.
+    """
     try:
         pipe = redis.pipeline(transaction=True)
         pipe.lpush(_EVENTS_KEY, json.dumps(record))
         pipe.ltrim(_EVENTS_KEY, 0, max_size - 1)
         await pipe.execute()
+        await _prune_old(redis)
     except Exception:
         logger.error(
             json.dumps(
                 {"event": "failover_event_append_failed", "request_id": record.get("request_id")}
             )
         )
+
+
+async def _prune_old(redis: Redis) -> None:
+    """Drop events older than the retention, from the tail, at most every 5 minutes."""
+    try:
+        first = await redis.set(_PRUNE_MARK, "1", nx=True, ex=_PRUNE_EVERY_SECONDS)
+        if not first:
+            return
+        cutoff = _retention_cutoff()
+        total = int(await redis.llen(_EVENTS_KEY))
+        end = total - 1
+        while end >= 0:
+            start = max(0, end - _SCAN_CHUNK + 1)
+            chunk = await redis.lrange(_EVENTS_KEY, start, end)
+            # Index 0 is the newest: the first event at or after the cutoff is
+            # where the fresh part of this chunk begins.
+            fresh = None
+            for offset, item in enumerate(chunk):
+                try:
+                    event = json.loads(item)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if str(event.get("ts", "")) >= cutoff:
+                    fresh = start + offset
+                    break
+            if fresh is not None:
+                if fresh < total - 1:
+                    await redis.ltrim(_EVENTS_KEY, 0, fresh)
+                return
+            end = start - 1
+        # Every retained event is older than the cutoff.
+        await redis.delete(_EVENTS_KEY)
+    except Exception:
+        logger.warning("could not prune old failover events", exc_info=True)
 
 
 _SCAN_CHUNK = 200
@@ -100,6 +154,8 @@ async def recent_failover_events(
     """
     page: list[dict] = []
     start = 0
+    cutoff = _retention_cutoff()
+    retired = False
     while len(page) < limit:
         raw_items = await redis.lrange(_EVENTS_KEY, start, start + _SCAN_CHUNK - 1)
         if not raw_items:
@@ -113,10 +169,20 @@ async def recent_failover_events(
                     json.dumps({"event": "failover_event_parse_skipped", "item": item})
                 )
                 continue
-            if before is not None and not event.get("ts", "") < before:
+            ts = str(event.get("ts") or "")
+            if not ts:
+                continue  # unreadable entry: skip it, do not stop the page
+            if ts < cutoff:
+                # The list is newest-first: nothing older is served, whatever
+                # the pruning marker has had time to delete yet.
+                retired = True
+                break
+            if before is not None and not ts < before:
                 continue
             page.append(event)
             if len(page) == limit:
                 break
-    next_before = page[-1]["ts"] if len(page) == limit else None
+        if retired:
+            break
+    next_before = page[-1]["ts"] if len(page) == limit and not retired else None
     return page, next_before

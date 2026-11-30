@@ -32,7 +32,14 @@ const LIVE_SNAP_MS = 1500;
 const LIVE_FALLBACK_MS = 60;
 let liveFrameId = 0;
 
-/* The diagram's grid, in viewBox units. */
+/* The diagram is drawn at the panel's real width, up to this much: past it the
+   wires would only get longer. */
+const LIVE_DIAGRAM_MAX = 1600;
+/* Seconds shown by the live traffic chart. */
+const LIVE_TRAFFIC_SECONDS = 120;
+
+/* The diagram's grid, in the drawing's own units. liveMeasure() fills it in from
+   the panel width, so the labels keep their size on a wide screen. */
 const LF = {
   width: 1000,
   top: 74,
@@ -57,17 +64,28 @@ const livePage = {
   paused: false,
   slow: false,
   firstBatch: true,
+  /* Only failures in the "what is happening now" list. */
+  problemsOnly: false,
   pauseButton: null,
   slowButton: null,
+  problemsToggle: null,
   stats: null,
   nowBox: null,
   flightsBox: null,
   clients: [],
   providers: [],
   gateway: null,
+  /* The last routing shown in the gateway box, kept so a redraw (a resize) can
+     put it back. */
+  route: '',
   signalLayer: null,
   tokens: new Map(),
   flights: new Map(),
+  /* The traffic chart and the per-second counts behind it. */
+  traffic: null,
+  trafficSvg: null,
+  trafficBox: null,
+  trafficAt: 0,
   /* Every call seen, by request id: loaded from the history and kept up to date by events. */
   calls: new Map(),
   /* The steps seen while this page is open, newest first. */
@@ -125,6 +143,16 @@ function liveShort(text, max) {
   return value.length > max ? value.slice(0, max - 1) + '…' : value;
 }
 
+/* Truncate to what fits a node of this width: the 16px title needs more room per
+   character than the 13px notes, and a narrow screen gets shorter boxes. */
+function liveFitLabel(text, width) {
+  return liveShort(text, Math.max(10, Math.floor(width / 8.8)));
+}
+
+function liveFitNote(text, width) {
+  return liveShort(text, Math.max(10, Math.floor(width / 7.2)));
+}
+
 function liveTokens(ev) {
   if (ev.prompt_tokens === null || ev.prompt_tokens === undefined) {
     return '';
@@ -165,6 +193,11 @@ function liveDescribe(ev, accountId) {
   ];
 }
 
+/* The step's tone is the fastest way to tell a failure from a normal step. */
+function liveIsProblem(row) {
+  return row.tone === 'exhausted';
+}
+
 /* -- the diagram ------------------------------------------------------------ */
 
 function liveRows() {
@@ -188,7 +221,21 @@ function liveCaption(text, x, y, anchor = 'middle', extra = '') {
   return svgEl('text', { x, y, class: 'lf-caption' + extra, 'text-anchor': anchor }, text);
 }
 
+/* Read the panel width and spread the three columns across it. A fixed viewBox
+   would scale the whole drawing, labels included, with the window. */
+function liveMeasure() {
+  const measured = livePage.svg ? livePage.svg.getBoundingClientRect().width : 0;
+  LF.width = Math.round(Math.max(680, Math.min(LIVE_DIAGRAM_MAX, measured || 1000)));
+  LF.clientX = Math.round(LF.width * 0.012);
+  LF.clientW = Math.round(LF.width * 0.23);
+  LF.providerW = LF.clientW;
+  LF.gatewayW = Math.round(LF.width * 0.24);
+  LF.gatewayX = Math.round(LF.width * 0.38);
+  LF.providerX = Math.round(LF.width * 0.76);
+}
+
 function liveLayout() {
+  liveMeasure();
   const rows = liveRows();
   const height = LF.top + rows * LF.row;
   livePage.svg.setAttribute('viewBox', '0 0 ' + LF.width + ' ' + height);
@@ -249,7 +296,7 @@ function liveSetWire(wire, busy, tone) {
 function liveNodeTexts() {
   for (const client of livePage.clients) {
     if (client.el) {
-      client.el.label.textContent = liveShort(liveClient(client.id), 26);
+      client.el.label.textContent = liveFitLabel(liveClient(client.id), LF.clientW);
       client.el.note.textContent = client.active ? client.active + ' request(s) in flight' : 'idle';
       client.el.note2.textContent = NUMBER_FORMAT.format(client.total) + ' request(s) seen';
     }
@@ -258,12 +305,13 @@ function liveNodeTexts() {
   for (const provider of livePage.providers) {
     if (provider.el) {
       provider.el.note.textContent = provider.active ? provider.active + ' request(s) in flight' : 'idle';
-      provider.el.note2.textContent = provider.last ? liveShort(provider.last, 32) : 'no traffic yet';
+      provider.el.note2.textContent = provider.last ? liveFitNote(provider.last, LF.providerW) : 'no traffic yet';
     }
     liveSetWire(provider.wire, provider.active > 0, 'try');
   }
   if (livePage.gateway) {
     livePage.gateway.sub.textContent = livePage.flights.size + ' in flight';
+    livePage.gateway.route.textContent = liveFitNote(livePage.route, LF.gatewayW);
   }
 }
 
@@ -533,7 +581,14 @@ function liveApply(ev, animate) {
     flight = { rid: ev.rid, account_id: ev.account_id, requested: ev.requested, model: ev.model, started: ev.t, stage: 'gateway', provider: null, attempts: 0, last: ev.t };
     livePage.flights.set(ev.rid, flight);
     /* Adding a client redraws the diagram, so read the gateway node after it. */
-    livePage.gateway.route.textContent = liveShort(ev.routed_by === 'supermode' ? 'supermode → ' + ev.model : ev.requested, 30);
+    const route =
+      ev.routed_by === 'supermode'
+        ? 'supermode → ' + ev.model
+        : ev.routed_by === 'master'
+          ? 'master → ' + ev.model
+          : ev.requested;
+    livePage.gateway.route.textContent = liveFitNote(route, LF.gatewayW);
+    livePage.route = route;
     if (animate) {
       liveMove(ev.rid, { x: LF.clientX + LF.clientW, y: client.y }, [liveGatewayEdge(client)], 'req');
       liveFlash(client.el, 'hot');
@@ -642,18 +697,33 @@ function liveStage(flight) {
 
 /* The last few steps in big, plain sentences, right under the diagram. */
 function liveDrawNow() {
-  const rows = livePage.feed.slice(0, LIVE_NOW_ROWS);
+  const matching = livePage.problemsOnly ? livePage.feed.filter(liveIsProblem) : livePage.feed;
+  const rows = matching.slice(0, LIVE_NOW_ROWS);
   if (!rows.length) {
-    livePage.nowBox.replaceChildren(el('p', 'note', 'Nothing yet. When a client calls the gateway, each step is written here as it happens.'));
+    livePage.nowBox.replaceChildren(
+      el(
+        'p',
+        'note',
+        livePage.problemsOnly
+          ? 'No failure in the steps seen since this page opened.'
+          : 'Nothing yet. When a client calls the gateway, each step is written here as it happens.'
+      )
+    );
     return;
   }
   const list = el('ol', 'lf-now');
   rows.forEach((row, index) => {
-    const item = el('li', 'lf-now-row' + (index === 0 ? ' is-newest' : ''));
+    const item = el('li', 'lf-now-row' + (index === 0 ? ' is-newest' : '') + (liveIsProblem(row) ? ' is-problem' : ''));
     item.append(el('span', 'lf-now-time', liveClock(row.ev.t)), el('span', 'badge badge--' + row.tone, row.step), el('span', 'lf-now-text', row.text));
     list.append(item);
   });
-  livePage.nowBox.replaceChildren(list);
+  const parts = [list];
+  if (livePage.problemsOnly) {
+    parts.push(
+      el('p', 'note', NUMBER_FORMAT.format(matching.length) + ' failure step(s) in ' + NUMBER_FORMAT.format(livePage.feed.length) + ' seen; showing the newest ' + rows.length + '.')
+    );
+  }
+  livePage.nowBox.replaceChildren(...parts);
 }
 
 function liveDrawFlights() {
@@ -683,7 +753,9 @@ function liveDrawFlights() {
     dataTable(
       [
         { label: 'Client', cell: (row) => liveClient(row.account_id) },
-        { label: 'Right now', cell: (row) => liveStage(row) },
+        { label: 'Asked for', cell: (row) => liveShort(row.requested || '—', 28) },
+        { label: 'Right now', cell: liveStage },
+        { label: 'Tries', cell: (row) => String(row.attempts || 0) },
         { label: 'Open for', cell: (row) => fmtMs(now - row.started) },
       ],
       rows,
@@ -697,6 +769,7 @@ function liveDrawStats() {
   const calls = [...livePage.calls.values()];
   const finished = calls.filter((call) => call.done).sort((a, b) => (b.t1 || 0) - (a.t1 || 0)).slice(0, 50);
   const good = finished.filter((call) => liveOk(call.status_code));
+  const failed = finished.length - good.length;
   const latencies = good.map((call) => call.latency_ms);
   const average = latencies.length ? latencies.reduce((a, b) => a + b, 0) / latencies.length : null;
   const perMinute = calls.filter((call) => now - call.t0 < 60000).length;
@@ -705,15 +778,118 @@ function liveDrawStats() {
     kpiCard('In flight', String(livePage.flights.size), 'requests being served now'),
     kpiCard('Last minute', String(perMinute), 'requests started'),
     kpiCard('Answered', finished.length ? fmtPct(good.length / finished.length, 0) : '—', 'of the last ' + finished.length + ' finished'),
+    kpiCard('Errors', String(failed), failed ? 'failed in the last ' + finished.length : 'none in the last ' + finished.length),
     kpiCard('Average time', fmtMs(average), 'answered, last ' + good.length)
   );
   livePage.stats.replaceChildren(cards);
-  livePage.panel.report(
-    livePage.paused
-      ? 'Paused. Resume to catch up.'
-      : 'Live. ' + NUMBER_FORMAT.format(livePage.calls.size) + ' call(s) in the history, ' + NUMBER_FORMAT.format(livePage.seen) + ' step(s) seen since you opened this page.',
-    'ok'
-  );
+  const lastStep = livePage.feed.length ? livePage.feed[0].ev.t : null;
+  const quiet = lastStep !== null ? now - lastStep : 0;
+  const status = livePage.paused
+    ? 'Paused. Resume to catch up.'
+    : 'Live. ' + NUMBER_FORMAT.format(livePage.calls.size) + ' call(s) in the history, ' +
+      NUMBER_FORMAT.format(livePage.seen) + ' step(s) seen since you opened this page.' +
+      (livePage.lastPollAt && quiet > 20000
+        ? ' No step for ' + humanizeSeconds(quiet / 1000) + ' — the gateway may be idle.'
+        : '');
+  livePage.panel.report(status, 'ok');
+}
+
+/* -- live traffic chart ------------------------------------------------------ */
+
+/* One point per second for the last two minutes, straight from the calls this
+   page keeps: requests started, answers returned, and failures. */
+function liveTrafficSample() {
+  const now = Date.now();
+  const started = new Array(LIVE_TRAFFIC_SECONDS).fill(0);
+  const answered = new Array(LIVE_TRAFFIC_SECONDS).fill(0);
+  const failed = new Array(LIVE_TRAFFIC_SECONDS).fill(0);
+  const slot = (ms) => {
+    if (!ms) {
+      return -1;
+    }
+    const age = Math.floor((now - ms) / 1000);
+    return age >= 0 && age < LIVE_TRAFFIC_SECONDS ? LIVE_TRAFFIC_SECONDS - 1 - age : -1;
+  };
+  for (const call of livePage.calls.values()) {
+    const start = slot(call.t0);
+    if (start >= 0) {
+      started[start] += 1;
+    }
+    const end = slot(call.t1);
+    if (end >= 0) {
+      (liveOk(call.status_code) ? answered : failed)[end] += 1;
+    }
+  }
+  return { started, answered, failed };
+}
+
+/* Painted at the width the shared chart helper measured, like every other
+   chart on the dashboard. */
+function liveTrafficPaint(width) {
+  const svg = livePage.trafficSvg;
+  const data = livePage.traffic;
+  if (!svg || !data) {
+    return;
+  }
+  const h = width > 1100 ? 168 : 148;
+  const pad = { left: 46, right: 14, top: 12, bottom: 24 };
+  const innerW = Math.max(1, width - pad.left - pad.right);
+  const innerH = Math.max(1, h - pad.top - pad.bottom);
+  const peak = Math.max(4, niceMax(Math.max(0, ...data.started, ...data.answered)));
+  const y = (value) => pad.top + innerH - (value / peak) * innerH;
+  const x = (index) => pad.left + (innerW / (LIVE_TRAFFIC_SECONDS - 1)) * index;
+  const parts = [];
+
+  for (let step = 0; step <= 4; step += 1) {
+    const value = (peak / 4) * step;
+    parts.push(
+      svgEl('line', { x1: pad.left, x2: width - pad.right, y1: y(value), y2: y(value), class: 'chart-grid' }),
+      svgEl('text', { x: pad.left - 8, y: y(value) + 4, class: 'chart-axis', 'text-anchor': 'end' }, fmtCompact(value))
+    );
+  }
+  for (const [index, label, anchor] of [
+    [0, '−2 min', 'start'],
+    [LIVE_TRAFFIC_SECONDS / 2, '−1 min', 'middle'],
+    [LIVE_TRAFFIC_SECONDS - 1, 'now', 'end'],
+  ]) {
+    parts.push(svgEl('text', { x: x(index), y: h - 6, class: 'chart-axis', 'text-anchor': anchor }, label));
+  }
+
+  for (const [key, stroke, fill] of [
+    ['started', 'chart-stroke--0', 'chart-fill--0'],
+    ['answered', 'chart-stroke--3', 'chart-fill--3'],
+    ['failed', 'chart-stroke--1', 'chart-fill--1'],
+  ]) {
+    const points = data[key].map((value, index) => x(index).toFixed(1) + ',' + y(value).toFixed(1));
+    if (key === 'started') {
+      const area = points.join(' ') + ' ' + x(LIVE_TRAFFIC_SECONDS - 1).toFixed(1) + ',' + y(0) + ' ' + x(0).toFixed(1) + ',' + y(0);
+      parts.push(svgEl('polygon', { points: area, class: 'chart-area ' + fill }));
+    }
+    parts.push(svgEl('polyline', { points: points.join(' '), class: 'chart-line ' + stroke }));
+  }
+
+  svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h);
+  svg.replaceChildren(...parts);
+}
+
+function liveTrafficDraw() {
+  livePage.traffic = liveTrafficSample();
+  livePage.trafficAt = Date.now();
+  chartPaint(livePage.trafficBox, true);
+}
+
+function liveTrafficLegend() {
+  const legend = el('div', 'chart-legend');
+  for (const [tone, label] of [
+    ['0', 'started'],
+    ['3', 'answered'],
+    ['1', 'failed'],
+  ]) {
+    const item = el('span', 'legend-item');
+    item.append(el('span', 'swatch swatch--' + tone), document.createTextNode(label));
+    legend.append(item);
+  }
+  return legend;
 }
 
 /* -- loading and polling ---------------------------------------------------- */
@@ -785,6 +961,10 @@ function liveTick() {
   }
   liveDrawFlights();
   liveDrawStats();
+  /* The chart moves once a second; a half-second repaint would only redo work. */
+  if (Date.now() - livePage.trafficAt >= 1000) {
+    liveTrafficDraw();
+  }
   /* Running calls show how long they have taken: refresh the table now and then. */
   if (livePage.flights.size && Date.now() - liveHist.drawnAt > 2000) {
     livePage.dirty = true;
@@ -820,6 +1000,8 @@ function liveReset() {
   liveNodeTexts();
   liveDrawNow();
   livePage.dirty = true;
+  livePage.trafficAt = 0;
+  liveTrafficDraw();
   liveTick();
 }
 
@@ -878,9 +1060,11 @@ function renderLive(view) {
   Object.assign(livePage, {
     cursor: null,
     paused: false,
+    problemsOnly: false,
     firstBatch: true,
     clients: [],
     providers: [],
+    route: '',
     tokens: new Map(),
     flights: new Map(),
     calls: new Map(),
@@ -889,6 +1073,8 @@ function renderLive(view) {
     frame: null,
     dirty: true,
     lastPollAt: 0,
+    traffic: null,
+    trafficAt: 0,
   });
   livePage.panel = createStatus();
   livePage.root = el('div', 'stack');
@@ -896,6 +1082,10 @@ function renderLive(view) {
   livePage.stats = el('div');
   livePage.nowBox = el('div');
   livePage.flightsBox = el('div');
+  livePage.trafficSvg = svgEl('svg', { class: 'chart-svg', role: 'img', 'aria-label': 'Requests per second over the last two minutes' });
+  livePage.trafficBox = el('figure', 'chart lf-traffic');
+  livePage.trafficBox.append(livePage.trafficSvg);
+  chartMount(livePage.trafficBox, liveTrafficPaint);
   livePage.pauseButton = button('Pause', 'ghost', () => {
     livePage.paused = !livePage.paused;
     livePage.pauseButton.textContent = livePage.paused ? 'Resume' : 'Pause';
@@ -915,10 +1105,33 @@ function renderLive(view) {
     livePage.slowButton.textContent = 'Slow motion: ' + (livePage.slow ? 'on' : 'off');
   });
 
+  const problems = el('input');
+  problems.type = 'checkbox';
+  problems.checked = false;
+  problems.addEventListener('change', () => {
+    livePage.problemsOnly = problems.checked;
+    liveDrawNow();
+  });
+  livePage.problemsToggle = problems;
+  const nowTools = el('div', 'filters lf-now-filter');
+  nowTools.append(
+    labelled('Only failures', problems),
+    el('p', 'note', 'Failures are a refused or failed provider try, or an error sent back to the client.')
+  );
+
   const split = el('div', 'lf-split');
-  split.append(panelSection('What is happening now', livePage.nowBox), panelSection('In flight', livePage.flightsBox));
+  split.append(
+    panelSection('What is happening now', nowTools, livePage.nowBox),
+    panelSection('In flight', livePage.flightsBox)
+  );
   livePage.root.append(
     livePage.stats,
+    panelSection(
+      'Traffic, last two minutes',
+      el('p', 'note', 'Requests started, answers returned and failures, per second, from the calls this page has seen.'),
+      livePage.trafficBox,
+      liveTrafficLegend()
+    ),
     panelSection(
       'Live flow',
       el('p', 'note', 'Follow one dot: it leaves a client, enters the gateway, goes to a provider and model, waits for the answer, comes back and returns to the client. A wire glows while a request is on it.'),
@@ -938,3 +1151,18 @@ function renderLive(view) {
   liveDrawNow();
   liveStart();
 }
+
+/* A wider or narrower window re-spreads the diagram at its new width; past
+   LIVE_DIAGRAM_MAX the drawing stays centred. The traffic chart is repainted by
+   the shared chart resize handler. */
+let liveResizeTimer = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(liveResizeTimer);
+  liveResizeTimer = setTimeout(() => {
+    if (!liveActive()) {
+      return;
+    }
+    liveLayout();
+    liveNodeTexts();
+  }, 150);
+});

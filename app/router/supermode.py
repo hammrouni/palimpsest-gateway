@@ -3,13 +3,24 @@
 A request for ``palimpsest/supermode`` is served by the best model the pool can
 serve right now, across every provider and key. "Best" is quality first:
 
-1. Every model a non-suspended key serves is a contender.
+1. Every model a non-suspended key serves is a contender, except models whose
+   keys all have supermode turned off (those keys still serve direct requests).
 2. Contenders that cannot take this request are dropped: a context window too
    small for the prompt, no vision for a request with images, no tool calling
    for a request with ``tools``.
-3. The rest are ranked by quality tier, highest first. Ties go to the model
-   with the most capacity left (uncapped keys, then remaining daily cap).
-4. Only models with a key that can serve them now are kept.
+3. A model name two providers serve is ranked once per provider, as
+   ``<provider>/<model>``: their context windows, tool support and health differ.
+   A name only one provider serves stays bare.
+4. Models that failed many times without a single success are dropped: they are
+   not chat models this pool can use. One success in a direct request brings them back.
+5. The rest are ranked by quality tier, highest first. Ties go to the model with
+   more ready keys, then the most capacity left (uncapped keys, then remaining
+   daily cap), then the name.
+6. Only models with a key that can serve them now are kept.
+
+The candidate reads are shared across targets: the pool, the used counters, the
+observed rate limits and the learned limits are read once per ranking, not once
+per model, so a large catalogue does not make the pick slower.
 
 The result is an ordered list: the first model serves the request and the
 others are tried in turn when every key of the one before is exhausted.
@@ -31,12 +42,13 @@ from dataclasses import dataclass
 from itertools import groupby
 
 from app.config import get_settings
-from app.pool.models import KeyState
+from app.pool.models import KeyState, Provider
 from app.pool.registry import PoolRegistry
 from app.router.learning import Learned, Needs, learned_many, needs_from
-from app.router.selection import select_candidates
+from app.router.selection import candidates_for_targets
 from app.router.supermode_profiles import ModelProfile, profile_for
 from app.router.supermode_scores import effective_scores
+from app.router.target import providers_by_model, target_name
 from app.schemas.chat import ChatCompletionRequest
 
 SUPERMODE_MODEL = "palimpsest/supermode"
@@ -79,6 +91,16 @@ def _with_learned(profile: ModelProfile, learned: Learned) -> ModelProfile:
     )
 
 
+# A model that has failed this many times without one success is not a chat model
+# this pool can use (a speech or embedding model, a name the provider does not
+# offer): leave it out instead of spending a retry on it for every request.
+_NEVER_WORKED_AFTER = 10
+
+
+def _never_worked(facts: Learned) -> bool:
+    return facts.ok == 0 and facts.fail >= _NEVER_WORKED_AFTER
+
+
 def _fits(profile: ModelProfile, needs: Needs) -> bool:
     if needs.vision and not profile.vision:
         return False
@@ -87,15 +109,65 @@ def _fits(profile: ModelProfile, needs: Needs) -> bool:
     return profile.context is None or needs.tokens <= profile.context
 
 
-def _quality(model: str, profile: ModelProfile, overrides: dict[str, int]) -> int:
-    return overrides.get(model, profile.quality)
-
-
 def _capacity(candidates: list) -> float:
     """Capacity left for a model: infinite with an uncapped key, else the cap sum."""
     if any(c.remaining_cap is None for c in candidates):
         return math.inf
     return float(sum(c.remaining_cap for c in candidates))
+
+
+def _targets(
+    records: list, serving: dict[str, frozenset[str]]
+) -> dict[str, tuple[str, Provider]]:
+    """Every servable target by name: ``name -> (model, provider)``.
+
+    A model two providers serve appears once per provider, named
+    ``<provider>/<model>``; one served by a single provider keeps its bare name.
+    """
+    providers = providers_by_model(records, serving)
+    targets: dict[str, tuple[str, Provider]] = {}
+    for model, serving_providers in providers.items():
+        for provider in serving_providers:
+            targets[target_name(provider, model, serving_providers)] = (model, provider)
+    return targets
+
+
+def _has_route(
+    records: list, serving: dict[str, frozenset[str]], model: str, provider: Provider
+) -> bool:
+    """Whether a key that may serve supermode traffic still lists ``model``.
+
+    A paused or spent key counts: the model is left out because no key is ready,
+    not because the operator turned it off for supermode. Only keys whose
+    supermode flag is off are excluded here.
+    """
+    return any(
+        record.state != KeyState.SUSPENDED
+        and record.supermode
+        and record.provider == provider
+        and model in serving[record.id]
+        for record in records
+    )
+
+
+def _supermode_keys(records: list) -> frozenset[str]:
+    """Keys supermode may use; the rest still serve direct requests."""
+    return frozenset(record.id for record in records if record.supermode)
+
+
+def _score_override(name: str, model: str, overrides: dict[str, int]) -> int | None:
+    """The operator's score for this exact target, else for the model name."""
+    return overrides.get(name, overrides.get(model))
+
+
+def _rank_key(candidates: list, capacity: float) -> tuple:
+    """Tie-break after quality: more ready keys, then more room, then the name.
+
+    ``capacity`` is infinite as soon as one key is uncapped, so it alone cannot
+    tell a model with one key from one with five. More ready keys means more
+    places the request can go before supermode has to move on.
+    """
+    return (-len(candidates), -capacity)
 
 
 async def rank_models(
@@ -109,36 +181,39 @@ async def rank_models(
     Read live: a key paused a moment ago (out of credits, throttled) is already
     left out, so asking again after a failure gives the next model that can
     really serve, whatever provider it is on. ``exclude`` drops models tried.
+    Keys whose operator turned supermode off are read for the model list but are
+    never candidates themselves.
     """
     if limit is None:
         limit = get_settings().supermode_fallback_models + 1
     records = await registry.list()
     serving = registry.serving_models(records)
-    served = {
-        model
-        for record in records
-        if record.state != KeyState.SUSPENDED
-        for model in serving[record.id]
-        if model not in exclude
+    targets = {
+        name: target for name, target in _targets(records, serving).items() if name not in exclude
     }
-    learned = await learned_many(registry.redis, sorted(served))
+    candidates_by_target = await candidates_for_targets(
+        registry, targets, records, allowed_keys=_supermode_keys(records)
+    )
+    learned = await learned_many(registry.redis, sorted(targets))
     overrides = await effective_scores(registry.redis)
     contenders = []
-    for model in served:
-        facts = learned[model]
+    for name, (model, _provider) in targets.items():
+        facts = learned[name]
         profile = _with_learned(_profile_of(model), facts)
-        if _fits(profile, needs):
-            contenders.append((_quality(model, profile, overrides) - facts.penalty(), model))
+        if _fits(profile, needs) and not _never_worked(facts):
+            base = _score_override(name, model, overrides)
+            quality = profile.quality if base is None else base
+            contenders.append((quality - facts.penalty(), name))
     contenders.sort(key=lambda item: (-item[0], item[1]))
 
     ranked: list[str] = []
     for _quality_tier, tier in groupby(contenders, key=lambda item: item[0]):
         scored = []
-        for _, model in tier:
-            candidates = await select_candidates(registry, model, records=records)
+        for _, name in tier:
+            candidates = candidates_by_target.get(name) or []
             if candidates:
-                scored.append((-_capacity(candidates), model))
-        ranked.extend(model for _, model in sorted(scored))
+                scored.append((*_rank_key(candidates, _capacity(candidates)), name))
+        ranked.extend(name for *_, name in sorted(scored))
         if len(ranked) >= limit:
             break
     return ranked[:limit]
@@ -159,7 +234,7 @@ class RankEntry:
     tools: bool | None
     keys_ready: int
     capacity: float | None  # remaining daily cap over its ready keys; None = uncapped
-    reason: str | None  # why it was left out: context, vision, tools, no_key_ready
+    reason: str | None  # why it was left out: context, vision, tools, never_worked, no_key_ready, supermode_off
     learned: Learned
 
     @property
@@ -174,18 +249,17 @@ async def explain_ranking(registry: PoolRegistry, needs: Needs) -> list[RankEntr
     """
     records = await registry.list()
     serving = registry.serving_models(records)
-    providers: dict[str, set[str]] = {}
-    for record in records:
-        if record.state == KeyState.SUSPENDED:
-            continue
-        for model in serving[record.id]:
-            providers.setdefault(model, set()).add(record.provider.value)
-    learned = await learned_many(registry.redis, sorted(providers))
+    targets = _targets(records, serving)
+    candidates_by_target = await candidates_for_targets(
+        registry, targets, records, allowed_keys=_supermode_keys(records)
+    )
+    learned = await learned_many(registry.redis, sorted(targets))
     overrides = await effective_scores(registry.redis)
 
     entries: list[RankEntry] = []
-    for model in sorted(providers):
-        facts = learned[model]
+    for name in sorted(targets):
+        model, provider = targets[name]
+        facts = learned[name]
         base = _profile_of(model)
         profile = _with_learned(base, facts)
         reason = None
@@ -195,19 +269,29 @@ async def explain_ranking(registry: PoolRegistry, needs: Needs) -> list[RankEntr
             reason = "tools"
         elif profile.context is not None and needs.tokens > profile.context:
             reason = "context"
-        candidates = []
-        if reason is None:
-            candidates = await select_candidates(registry, model, records=records)
-            if not candidates:
-                reason = "no_key_ready"
+        elif _never_worked(facts):
+            reason = "never_worked"
+        candidates = candidates_by_target.get(name) or []
+        if reason is None and not candidates:
+            # Distinguish "every key is paused or spent" from "the operator
+            # turned this model's keys off for supermode": both leave it out,
+            # for different reasons and fixes.
+            reason = (
+                "no_key_ready"
+                if _has_route(records, serving, model, provider)
+                else "supermode_off"
+            )
+        if reason is not None:
+            candidates = []
         capacity = _capacity(candidates) if candidates else 0.0
-        quality = overrides.get(model, base.quality)
+        override = _score_override(name, model, overrides)
+        quality = base.quality if override is None else override
         entries.append(
             RankEntry(
-                model=model,
-                providers=tuple(sorted(providers[model])),
+                model=name,
+                providers=(provider.value,),
                 base_quality=base.quality,
-                override=overrides.get(model),
+                override=override,
                 penalty=facts.penalty(),
                 score=quality - facts.penalty(),
                 context=profile.context,
@@ -223,6 +307,7 @@ async def explain_ranking(registry: PoolRegistry, needs: Needs) -> list[RankEntr
         key=lambda e: (
             not e.ranked,
             -e.score,
+            -e.keys_ready,
             0 if e.capacity is None else 1,
             -(e.capacity or 0.0),
             e.model,
