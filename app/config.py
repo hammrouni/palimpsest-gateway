@@ -80,6 +80,21 @@ class Settings(BaseSettings):
     # Sessions stay per-account either way.
     auto_create_sessions: bool = False
 
+    # Session storage bounds. The gateway keeps only enough history to resume a
+    # conversation on failover, not an archive: these caps keep Redis from
+    # growing with the size of every client prompt. A stored exchange over
+    # ``session_max_exchange_bytes`` keeps its newest messages whole; a session
+    # keeps at most ``session_max_exchanges`` exchanges and expires after
+    # ``session_ttl_hours`` without activity.
+    session_ttl_hours: int = Field(default=48, ge=1, le=720)
+    session_max_exchanges: int = Field(default=100, ge=1, le=1000)
+    session_max_exchange_bytes: int = Field(default=65536, ge=1024, le=1048576)
+
+    # In-process cache for the pool key list, in seconds. One request reads the
+    # registry several times (selection, failover, learning); a short cache
+    # removes the duplication. Writes invalidate it. 0 disables.
+    pool_cache_seconds: float = Field(default=1.0, ge=0, le=30)
+
     # Operator statistics: days of token counters kept, recent requests kept.
     usage_retention_days: int = Field(default=90, ge=1, le=365)
     usage_recent_max: int = Field(default=500, ge=10, le=10000)
@@ -111,6 +126,11 @@ class Settings(BaseSettings):
     # to all the provider's keys. Saving a key's models also copies that list to
     # the provider's other keys.
     share_models_by_provider: bool = False
+
+    # List ``<provider>/<model>`` in GET /v1/models for a model that two or more
+    # providers serve, so a client can pick one. Off by default: the listing then
+    # never names a provider. Requests with the prefix route either way.
+    list_provider_models: bool = False
 
     # When set, every chat request is served by this model, whatever model the
     # client asked for. Empty means each request gets the model it names.
@@ -171,6 +191,9 @@ class Settings(BaseSettings):
 
     # Maximum length of the failover-events list.
     failover_event_log_size: int = Field(default=1000, ge=1)
+    # Failover events older than this are pruned and never served, so the list
+    # cannot grow its read cost with the age of the instance.
+    failover_event_retention_hours: int = Field(default=168, ge=1)
 
     # Settlement idempotency marker TTL. Must outlive the longest request
     # (at least provider_timeout * retry_budget).

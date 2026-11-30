@@ -21,6 +21,7 @@ the model string.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import Coroutine
@@ -135,7 +136,10 @@ class UsageStore:
         model = model[:_MODEL_MAX]
         if outcome in THROTTLED_OUTCOMES:
             ttl = retry_after_s if retry_after_s and retry_after_s > 0 else _THROTTLE_MARK_DEFAULT_S
-            marker = _THROTTLE_MARK.format(account=account_id, model=model)
+            # Hash the model: a client rotating names must not mint one Redis
+            # key per name on an instance that has no maxmemory.
+            model_tag = hashlib.sha1(model.encode()).hexdigest()[:16]
+            marker = _THROTTLE_MARK.format(account=account_id, model=model_tag)
             first = await self.redis.set(marker, "1", nx=True, ex=min(ttl, _THROTTLE_MARK_MAX_S))
             if not first:
                 await StatsStore(self.redis).record_repeat(account_id=account_id, now=now)

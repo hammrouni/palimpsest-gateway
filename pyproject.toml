@@ -28,6 +28,7 @@ dependencies = [
     "fastuuid>=0.14.0",
     "cryptography==50.0.0",
     "httpx>=0.26.0",
+    "anyio>=4.0",
 ]
 
 [project.optional-dependencies]

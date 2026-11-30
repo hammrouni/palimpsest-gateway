@@ -11,6 +11,7 @@ attempts, which key served which model.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Any
@@ -31,8 +32,13 @@ _REFUSED_WINDOW_S = 30
 async def record(redis: Any, call: dict[str, Any]) -> None:
     """Add one finished request to the history."""
     if not call.get("attempts") and call.get("outcome") in THROTTLED_OUTCOMES:
+        # Hash the client-supplied name: rotating model strings must not create
+        # unbounded marker keys.
+        requested = hashlib.sha1(
+            str(call.get("requested")).encode()
+        ).hexdigest()[:16]
         mark = _REFUSED_MARK.format(
-            account=call.get("account_id"), requested=str(call.get("requested"))[:80], outcome=call["outcome"]
+            account=call.get("account_id"), requested=requested, outcome=call["outcome"]
         )
         if not await redis.set(mark, "1", nx=True, ex=_REFUSED_WINDOW_S):
             return

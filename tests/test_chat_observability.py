@@ -192,6 +192,45 @@ async def test_pool_exhausted_logs_exhausted_429(client, redis, caplog):
 
 
 @pytest.mark.asyncio
+async def test_missing_api_key_is_logged_and_counted(client, redis, caplog):
+    """A rejected authentication never reaches the chat handler; it is recorded anyway."""
+    from app.usage.store import UsageStore
+
+    with caplog.at_level(logging.INFO, logger="palimpsest.requests"):
+        resp = await client.post("/v1/chat/completions", json=_BODY)
+
+    assert resp.status_code == 401
+    record = _last_record(caplog)
+    assert record["status_code"] == 401
+    assert record["outcome"] == "rejected_401"
+    assert record["request_id"] == resp.headers["x-request-id"]
+    recent = await UsageStore(redis).recent(10)
+    assert recent[0]["request_id"] == resp.headers["x-request-id"]
+    assert recent[0]["outcome"] == "rejected_401"
+
+
+@pytest.mark.asyncio
+async def test_malformed_body_is_logged_and_counted(client, redis, caplog):
+    """A validation failure before the handler is also one recorded request."""
+    from app.usage.store import UsageStore
+
+    api_key, _ = await _new_account(client)
+    with caplog.at_level(logging.INFO, logger="palimpsest.requests"):
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"model": "gpt-4o-mini", "messages": "not a list"},
+        )
+
+    assert resp.status_code == 422
+    record = _last_record(caplog)
+    assert record["status_code"] == 422
+    assert record["outcome"] == "rejected_422"
+    recent = await UsageStore(redis).recent(10)
+    assert recent[0]["request_id"] == resp.headers["x-request-id"]
+
+
+@pytest.mark.asyncio
 async def test_prompts_opt_in_logs_current_turn_only(
     client, redis, chat_provider_mock, caplog, monkeypatch
 ):
@@ -626,10 +665,14 @@ async def test_blocking_404_and_422_header_equals_logged_request_id(
             json=_BODY,
         )
     assert not_found.status_code == 404
-    recs = _records(caplog)
-    assert len(recs) == 1  # 422 is rejected pre-log; the 404 logs exactly one
-    assert not_found.headers["x-request-id"] == recs[0]["request_id"]
     assert bad_id.status_code == 422
+    recs = _records(caplog)
+    assert len(recs) == 2  # one record per rejected request, 422 included
+    assert not_found.headers["x-request-id"] == recs[0]["request_id"]
+    assert recs[0]["outcome"] == "rejected_404"
+    assert recs[1]["request_id"] == "rid-422"
+    assert recs[1]["status_code"] == 422
+    assert recs[1]["outcome"] == "rejected_422"
     assert bad_id.headers["x-request-id"] == "rid-422"
 
 

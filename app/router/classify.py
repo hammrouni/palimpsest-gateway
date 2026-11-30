@@ -52,6 +52,23 @@ _MODEL_SCOPED_403_RE = re.compile(
 )
 
 _DAILY_LIMIT_RE = re.compile(r"(?i)(per[-\s]?day|daily)")
+
+# OpenRouter answers a key that hit its own spend cap with a 403 "Key limit
+# exceeded (daily limit)". The credential is valid; the key just has no budget.
+_KEY_LIMIT_RE = re.compile(r"(?i)key limit exceeded")
+
+# A 403 about this one request: input flagged by moderation. It fails on every
+# key, so it is fatal (the client must change the request), never a key pause.
+_MODERATION_403_RE = re.compile(
+    r"(?i)(flagged|moderation|content[_ -]?policy|violat)"
+)
+
+# A 403 about where this model is offered. The key is fine; this model is not
+# usable there, so pause it on that key and rotate.
+_REGION_403_RE = re.compile(
+    r"(?i)(not available in your (region|country)|unsupported (region|country)|"
+    r"(region|country).*(not|unsupported))"
+)
 # Our own host cannot reach the provider (DNS, refused, no route). Not the key's
 # or the model's fault, so nothing is paused for it.
 _CONNECTIVITY_RE = re.compile(
@@ -84,6 +101,10 @@ _IMAGE_NOT_SUPPORTED_MESSAGE = (
 _MODEL_SCOPED_403_MESSAGE = (
     "The selected model is not available with the current provider key; "
     "choose a different model or contact the operator."
+)
+_MODERATION_MESSAGE = (
+    "The provider's content policy rejected this request; change the prompt "
+    "or attachments and try again."
 )
 
 
@@ -127,6 +148,8 @@ def classify(error: ProviderAttemptError) -> Classification:
         return Classification("exhausted", 429, "rate_limit_exceeded", RATE_LIMIT)
     if (status == 400 or status == 403) and _QUOTA_MARKER_RE.search(message):
         return Classification("exhausted", 429, "rate_limit_exceeded", RATE_LIMIT)
+    if status == 403 and _KEY_LIMIT_RE.search(message):
+        return Classification("exhausted", 429, "rate_limit_exceeded", RATE_LIMIT)
     if status == 400 and _MODEL_DOWN_RE.search(message):
         return Classification("transient", 503, "provider_unavailable", PROVIDER_UNAVAILABLE)
     if status == 400 and _CONTEXT_MARKER_RE.search(message):
@@ -155,6 +178,15 @@ def classify(error: ProviderAttemptError) -> Classification:
         # Check if this is a model-scoped 403 (not a real auth failure)
         if _MODEL_SCOPED_403_RE.search(message):
             return Classification("model_scoped", 502, "model_not_allowed", _MODEL_SCOPED_403_MESSAGE)
+        if status == 403 and _MODERATION_403_RE.search(message):
+            # The prompt itself was refused: every key would refuse it. Tell
+            # the client and do not suspend or cool anything down.
+            return Classification("fatal", 400, "invalid_request", _MODERATION_MESSAGE)
+        if status == 403 and _REGION_403_RE.search(message):
+            # The key is fine; this model is not offered where it is called.
+            return Classification(
+                "model_scoped", 502, "model_not_allowed", _MODEL_SCOPED_403_MESSAGE
+            )
         # Real auth failure: suspend the entire key
         return Classification("rejected", 502, "upstream_rejected", _UPSTREAM_REJECTED_MESSAGE)
     if status == 400:
@@ -182,6 +214,12 @@ def pause_reason(error: ProviderAttemptError) -> str:
         return "no_credits"
     if status == 429 or (status in (400, 403) and _QUOTA_MARKER_RE.search(message)):
         return "daily_limit" if _DAILY_LIMIT_RE.search(message) else "rate_limit"
+    if status == 403 and _KEY_LIMIT_RE.search(message):
+        return "daily_limit" if _DAILY_LIMIT_RE.search(message) else "no_credits"
+    if status == 403 and _MODERATION_403_RE.search(message):
+        return "content_policy"
+    if status == 403 and _REGION_403_RE.search(message):
+        return "model_unavailable"
     if status in (401, 403):
         return "model_unavailable" if _MODEL_SCOPED_403_RE.search(message) else "auth"
     if status == 404:

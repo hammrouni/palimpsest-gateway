@@ -132,11 +132,70 @@ function niceMax(value) {
   return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * power;
 }
 
-function chartLegend(series) {
+/* Charts are drawn at their real pixel width. A fixed viewBox would scale the
+   axis text and the drawing with the panel: on a wide screen the labels grow
+   until the chart no longer fits. Each figure is painted once when built, again
+   whenever its width changes, and again on every window resize. */
+const CHART_MIN_WIDTH = 320;
+const CHART_DEFAULT_WIDTH = 800;
+const chartPaints = new WeakMap();
+let chartResizeTimer = 0;
+
+/* Repaint only when the width really changed: the height moves with the repaint,
+   which would otherwise ask for another one. `force` is for new data. */
+function chartPaint(box, force = false) {
+  const paint = chartPaints.get(box);
+  if (!paint) {
+    return;
+  }
+  const width = Math.round(box.clientWidth || 0);
+  const target = Math.max(CHART_MIN_WIDTH, width || CHART_DEFAULT_WIDTH);
+  if (!force && paint.width === target) {
+    return;
+  }
+  paint.width = target;
+  paint(target);
+}
+
+const chartObserver =
+  typeof ResizeObserver === 'function'
+    ? new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.target.isConnected) {
+            chartObserver.unobserve(entry.target);
+            chartPaints.delete(entry.target);
+            continue;
+          }
+          chartPaint(entry.target);
+        }
+      })
+    : null;
+
+function chartMount(box, paint) {
+  chartPaints.set(box, paint);
+  paint.width = CHART_DEFAULT_WIDTH;
+  paint(CHART_DEFAULT_WIDTH);
+  if (chartObserver) {
+    chartObserver.observe(box);
+  } else if (typeof requestAnimationFrame === 'function') {
+    /* Built before the panel is laid out: paint again once the width is known. */
+    requestAnimationFrame(() => chartPaint(box, true));
+  }
+}
+
+window.addEventListener('resize', () => {
+  clearTimeout(chartResizeTimer);
+  chartResizeTimer = setTimeout(() => {
+    document.querySelectorAll('figure.chart').forEach((box) => chartPaint(box));
+  }, 120);
+});
+
+function chartLegend(series, tone) {
+  const pick = tone || ((index) => index % 6);
   const legend = el('div', 'chart-legend');
   series.forEach((entry, index) => {
     const item = el('span', 'legend-item');
-    item.append(el('span', 'swatch swatch--' + (index % 6)), document.createTextNode(entry.label));
+    item.append(el('span', 'swatch swatch--' + pick(index)), document.createTextNode(entry.label));
     legend.append(item);
   });
   return legend;
@@ -144,15 +203,13 @@ function chartLegend(series) {
 
 /* A line/area chart (kind 'line') or stacked columns (kind 'bar'). `series` is
    [{ label, values }]; `labels` is the x axis, one per value. */
-function trendChart(labels, series, { kind = 'line', height = 190, format = fmtCompact } = {}) {
+function trendChart(labels, series, { kind = 'line', height = 190, format = fmtCompact, offset = 0, xLabels = true, palette = null } = {}) {
   const box = el('figure', 'chart');
-  const aspectWidth = 800;
-  const aspectHeight = height;
-  const pad = { left: 46, right: 10, top: 10, bottom: 24 };
-  const svg = svgEl('svg', { viewBox: '0 0 ' + aspectWidth + ' ' + aspectHeight, class: 'chart-svg', role: 'img' });
-  const innerW = aspectWidth - pad.left - pad.right;
-  const innerH = aspectHeight - pad.top - pad.bottom;
+  const svg = svgEl('svg', { class: 'chart-svg', role: 'img' });
   const count = labels.length;
+  /* Series colour: an explicit palette wins, then the offset keeps the colours
+     of a series across two charts. */
+  const tone = (index) => (palette && palette[index] !== undefined ? palette[index] : (index + offset) % 6);
 
   const totals = labels.map((_, i) =>
     kind === 'bar'
@@ -160,76 +217,92 @@ function trendChart(labels, series, { kind = 'line', height = 190, format = fmtC
       : Math.max(0, ...series.map((entry) => entry.values[i] || 0))
   );
   const max = niceMax(Math.max(0, ...totals));
-  const y = (value) => pad.top + innerH - (value / max) * innerH;
-  const x = (index) =>
-    kind === 'bar'
-      ? pad.left + (innerW / Math.max(count, 1)) * (index + 0.5)
-      : pad.left + (count <= 1 ? innerW / 2 : (innerW / (count - 1)) * index);
 
-  for (let step = 0; step <= 4; step += 1) {
-    const value = (max / 4) * step;
-    svg.append(
-      svgEl('line', { x1: pad.left, x2: aspectWidth - pad.right, y1: y(value), y2: y(value), class: 'chart-grid' }),
-      svgEl('text', { x: pad.left - 6, y: y(value) + 4, class: 'chart-axis', 'text-anchor': 'end' }, format(value))
-    );
-  }
-  const labelEvery = Math.max(1, Math.ceil(count / 7));
-  labels.forEach((label, index) => {
-    const last = index === count - 1;
-    // A regular tick too close to the always-shown last label would overlap it.
-    const crowded = !last && count - 1 - index < labelEvery / 2;
-    if ((index % labelEvery === 0 && !crowded) || last) {
-      /* On a line chart the last point sits on the right edge: anchor its label
-         there so it is not cut off. */
-      const anchor = kind === 'line' && last && count > 1 ? 'end' : 'middle';
-      svg.append(
-        svgEl('text', { x: x(index), y: height - 6, class: 'chart-axis', 'text-anchor': anchor }, label)
+  const paint = (width) => {
+    /* A wide panel gets a slightly taller chart: the same height would read as
+       a strip stretched across the screen. */
+    const h = height + (width > 900 ? Math.min(70, Math.round((width - 900) / 16)) : 0);
+    const pad = { left: 52, right: 14, top: 12, bottom: xLabels ? 26 : 12 };
+    const innerW = Math.max(1, width - pad.left - pad.right);
+    const innerH = Math.max(1, h - pad.top - pad.bottom);
+    const y = (value) => pad.top + innerH - (value / max) * innerH;
+    const x = (index) =>
+      kind === 'bar'
+        ? pad.left + (innerW / Math.max(count, 1)) * (index + 0.5)
+        : pad.left + (count <= 1 ? innerW / 2 : (innerW / (count - 1)) * index);
+    const parts = [];
+
+    for (let step = 0; step <= 4; step += 1) {
+      const value = (max / 4) * step;
+      parts.push(
+        svgEl('line', { x1: pad.left, x2: width - pad.right, y1: y(value), y2: y(value), class: 'chart-grid' }),
+        svgEl('text', { x: pad.left - 8, y: y(value) + 4, class: 'chart-axis', 'text-anchor': 'end' }, format(value))
       );
     }
-  });
-
-  if (kind === 'bar') {
-    const barW = Math.max(2, Math.min(28, (innerW / Math.max(count, 1)) * 0.7));
-    labels.forEach((label, index) => {
-      let base = 0;
-      series.forEach((entry, s) => {
-        const value = entry.values[index] || 0;
-        if (value <= 0) {
-          return;
+    /* Only as many x labels as fit side by side. */
+    const labelEvery = Math.max(1, Math.ceil(count / Math.max(2, Math.floor(innerW / 84))));
+    if (xLabels) {
+      labels.forEach((label, index) => {
+        const last = index === count - 1;
+        // A regular tick too close to the always-shown last label would overlap it.
+        const crowded = !last && count - 1 - index < labelEvery / 2;
+        if ((index % labelEvery === 0 && !crowded) || last) {
+          /* On a line chart the last point sits on the right edge: anchor its label
+             there so it is not cut off. */
+          const anchor = kind === 'line' && last && count > 1 ? 'end' : 'middle';
+          parts.push(svgEl('text', { x: x(index), y: h - 6, class: 'chart-axis', 'text-anchor': anchor }, label));
         }
-        const bar = svgEl('rect', {
-          x: x(index) - barW / 2,
-          y: y(base + value),
-          width: barW,
-          height: Math.max(1, y(base) - y(base + value)),
-          class: 'chart-bar chart-fill--' + (s % 6),
+      });
+    }
+
+    if (kind === 'bar') {
+      const barW = Math.max(2, Math.min(32, (innerW / Math.max(count, 1)) * 0.7));
+      labels.forEach((label, index) => {
+        let base = 0;
+        series.forEach((entry, s) => {
+          const value = entry.values[index] || 0;
+          if (value <= 0) {
+            return;
+          }
+          const bar = svgEl('rect', {
+            x: x(index) - barW / 2,
+            y: y(base + value),
+            width: barW,
+            height: Math.max(1, y(base) - y(base + value)),
+            class: 'chart-bar chart-fill--' + tone(s),
+          });
+          bar.append(svgEl('title', {}, label + ' · ' + entry.label + ': ' + NUMBER_FORMAT.format(value)));
+          parts.push(bar);
+          base += value;
         });
-        bar.append(svgEl('title', {}, label + ' · ' + entry.label + ': ' + NUMBER_FORMAT.format(value)));
-        svg.append(bar);
-        base += value;
       });
-    });
-  } else {
-    series.forEach((entry, s) => {
-      const points = entry.values.map((value, index) => [x(index), y(value || 0)]);
-      if (points.length > 1) {
-        const line = points.map(([px, py]) => px.toFixed(1) + ',' + py.toFixed(1)).join(' ');
-        const area = line + ' ' + points[points.length - 1][0].toFixed(1) + ',' + y(0) + ' ' + points[0][0].toFixed(1) + ',' + y(0);
-        svg.append(
-          svgEl('polygon', { points: area, class: 'chart-area chart-fill--' + (s % 6) }),
-          svgEl('polyline', { points: line, class: 'chart-line chart-stroke--' + (s % 6) })
-        );
-      }
-      points.forEach(([px, py], index) => {
-        const dot = svgEl('circle', { cx: px, cy: py, r: count > 40 ? 1.5 : 3, class: 'chart-dot chart-fill--' + (s % 6) });
-        dot.append(svgEl('title', {}, labels[index] + ' · ' + entry.label + ': ' + NUMBER_FORMAT.format(entry.values[index] || 0)));
-        svg.append(dot);
+    } else {
+      series.forEach((entry, s) => {
+        const points = entry.values.map((value, index) => [x(index), y(value || 0)]);
+        if (points.length > 1) {
+          const line = points.map(([px, py]) => px.toFixed(1) + ',' + py.toFixed(1)).join(' ');
+          const area = line + ' ' + points[points.length - 1][0].toFixed(1) + ',' + y(0) + ' ' + points[0][0].toFixed(1) + ',' + y(0);
+          parts.push(
+            svgEl('polygon', { points: area, class: 'chart-area chart-fill--' + tone(s) }),
+            svgEl('polyline', { points: line, class: 'chart-line chart-stroke--' + tone(s) })
+          );
+        }
+        points.forEach(([px, py], index) => {
+          const dot = svgEl('circle', { cx: px, cy: py, r: count > 40 ? 1.5 : 3, class: 'chart-dot chart-fill--' + tone(s) });
+          dot.append(svgEl('title', {}, labels[index] + ' · ' + entry.label + ': ' + NUMBER_FORMAT.format(entry.values[index] || 0)));
+          parts.push(dot);
+        });
       });
-    });
-  }
+    }
+
+    svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h);
+    svg.replaceChildren(...parts);
+  };
+
   box.append(svg);
+  chartMount(box, paint);
   if (series.length > 1 || kind === 'bar') {
-    box.append(chartLegend(series));
+    box.append(chartLegend(series, tone));
   }
   if (!totals.some((value) => value > 0)) {
     box.append(el('p', 'note', 'No traffic in this range yet.'));
@@ -253,36 +326,45 @@ function trafficHeatmap(hourly) {
     grid[moment.getUTCDay()][moment.getUTCHours()] += row.requests;
   }
   const max = Math.max(1, ...grid.flat());
-  const cell = 22;
-  const left = 34;
-  const top = 16;
-  const svg = svgEl('svg', {
-    viewBox: '0 0 ' + (left + 24 * cell) + ' ' + (top + 7 * cell + 4),
-    class: 'chart-svg heatmap',
-    role: 'img',
-  });
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  for (let hour = 0; hour < 24; hour += 3) {
-    svg.append(svgEl('text', { x: left + hour * cell + cell / 2, y: 11, class: 'chart-axis', 'text-anchor': 'middle' }, String(hour)));
-  }
-  grid.forEach((row, day) => {
-    svg.append(svgEl('text', { x: left - 6, y: top + day * cell + cell * 0.65, class: 'chart-axis', 'text-anchor': 'end' }, days[day]));
-    row.forEach((value, hour) => {
-      const rect = svgEl('rect', {
-        x: left + hour * cell + 1,
-        y: top + day * cell + 1,
-        width: cell - 2,
-        height: cell - 2,
-        rx: 3,
-        class: 'heat-cell',
-        'fill-opacity': value ? 0.12 + 0.88 * (value / max) : 0.05,
-      });
-      rect.append(svgEl('title', {}, days[day] + ' ' + hour + ':00 UTC · ' + NUMBER_FORMAT.format(value) + ' requests'));
-      svg.append(rect);
-    });
-  });
   const box = el('figure', 'chart');
+  const svg = svgEl('svg', { class: 'chart-svg heatmap', role: 'img', 'aria-label': 'Requests per weekday and hour, UTC' });
+
+  /* Square cells that grow with the panel, up to a size that still reads as a
+     grid instead of a wall of blocks. */
+  const paint = (width) => {
+    const left = 38;
+    const top = 16;
+    const cell = Math.max(16, Math.min(40, Math.floor((width - left - 6) / 24)));
+    const svgW = left + 24 * cell;
+    const h = top + 7 * cell + 4;
+    const parts = [];
+    for (let hour = 0; hour < 24; hour += 3) {
+      parts.push(svgEl('text', { x: left + hour * cell + cell / 2, y: 11, class: 'chart-axis', 'text-anchor': 'middle' }, String(hour)));
+    }
+    grid.forEach((row, day) => {
+      parts.push(svgEl('text', { x: left - 6, y: top + day * cell + cell * 0.65, class: 'chart-axis', 'text-anchor': 'end' }, days[day]));
+      row.forEach((value, hour) => {
+        const rect = svgEl('rect', {
+          x: left + hour * cell + 1,
+          y: top + day * cell + 1,
+          width: cell - 2,
+          height: cell - 2,
+          rx: 3,
+          class: 'heat-cell',
+          'fill-opacity': value ? 0.12 + 0.88 * (value / max) : 0.05,
+        });
+        rect.append(svgEl('title', {}, days[day] + ' ' + hour + ':00 UTC · ' + NUMBER_FORMAT.format(value) + ' requests'));
+        parts.push(rect);
+      });
+    });
+    svg.setAttribute('width', String(Math.round(svgW)));
+    svg.setAttribute('viewBox', '0 0 ' + svgW + ' ' + h);
+    svg.replaceChildren(...parts);
+  };
+
   box.append(svg);
+  chartMount(box, paint);
   return box;
 }
 
@@ -363,14 +445,45 @@ function successNote(totals) {
   return totals.throttled ? note + ' · ' + NUMBER_FORMAT.format(totals.throttled) + ' throttled' : note;
 }
 
-/* Requests, real failures, and capacity refusals as three lines: a burst of
-   rate limits shows as throttled, not as errors. */
-function trafficSeries(rows) {
-  return [
-    { label: 'Requests', values: rows.map((row) => row.requests) },
-    { label: 'Errors', values: rows.map((row) => row.errors_4xx + row.errors_5xx) },
-    { label: 'Throttled', values: rows.map((row) => row.throttled || 0) },
-  ];
+/* Failed provider tries: a request the gateway retried or moved on from. The
+   request log shows them as red rows, and they run in the hundreds per day, so
+   the failures chart would look empty without them. Only the daily rows carry
+   the classes; hourly rows (and one user's own trend) leave the series out. */
+function failedTries(row) {
+  const classes = row.error_classes;
+  if (!classes) {
+    return null;
+  }
+  return Object.values(classes).reduce((sum, value) => sum + (Number(value) || 0), 0);
+}
+
+/* Requests and failures travel at very different magnitudes: a day of traffic is
+   in the thousands, the failures in the tens or hundreds. On one axis the error
+   line hugs zero and reads as "no errors", so the volume gets the top chart and
+   the failures their own scale under it, with the colours kept. */
+function trafficCharts(labels, rows) {
+  const box = el('div', 'chart-stack');
+  const tries = rows.map(failedTries);
+  const failures = [];
+  if (tries.every((value) => value !== null)) {
+    failures.push({ label: 'Failed tries', values: tries });
+  }
+  failures.push(
+    { label: 'Errors', values: rows.map((row) => (row.errors_4xx || 0) + (row.errors_5xx || 0)) },
+    { label: 'Throttled', values: rows.map((row) => row.throttled || 0) }
+  );
+  box.append(
+    trendChart(labels, [{ label: 'Requests', values: rows.map((row) => row.requests) }], { xLabels: false }),
+    trendChart(labels, failures, { height: 120, palette: [4, 1, 2].slice(3 - failures.length) }),
+    el(
+      'p',
+      'note',
+      'Top: requests. Bottom, on its own scale: ' +
+        (failures.length === 3 ? 'failed provider tries, ' : '') +
+        'errors (4xx + 5xx) and throttled requests.'
+    )
+  );
+  return box;
 }
 
 function drawOverview() {
@@ -419,7 +532,7 @@ function drawOverview() {
   nodes.push(
     panelSection(
       'Requests, errors and throttled per day',
-      trendChart(labels, trafficSeries(data.daily))
+      trafficCharts(labels, data.daily)
     ),
     panelSection(
       'Tokens per day',
@@ -615,9 +728,9 @@ function drawPerformance() {
   nodes.push(
     panelSection(
       'Last 48 hours',
-      trendChart(
+      trafficCharts(
         hourly.slice(-48).map((row) => new Date(row.hour).getUTCHours() + 'h'),
-        trafficSeries(hourly.slice(-48))
+        hourly.slice(-48)
       )
     ),
     panelSection('Busiest hours (last 14 days, UTC)', trafficHeatmap(hourly))
@@ -1142,6 +1255,7 @@ function drawSystem(data) {
     ['Hourly counters kept', retention.hourly_retention_hours / 24 + ' days'],
     ['Recent requests kept', NUMBER_FORMAT.format(retention.usage_recent_max)],
     ['Failover events kept', NUMBER_FORMAT.format(retention.failover_event_log_size)],
+    ['Failover events max age', retention.failover_event_retention_hours + ' hours'],
   ];
   const origin = window.location.origin;
   const scrape = el('pre', 'code-block');
@@ -1214,9 +1328,9 @@ async function showUserDetail(accountId) {
       capBox,
       panelSection(
         'Requests per day',
-        trendChart(
+        trafficCharts(
           data.daily.map((day) => day.day.slice(5)),
-          trafficSeries(data.daily)
+          data.daily
         )
       ),
       panelSection(

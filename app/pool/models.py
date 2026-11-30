@@ -140,6 +140,9 @@ class KeyCreate(BaseModel):
     # ``custom`` unless PALIMPSEST_CUSTOM_BASE_URL is set; otherwise the
     # provider's own endpoint is used.
     base_url: str | None = None
+    # Whether supermode may pick the models this key serves. A key turned off
+    # still serves direct requests; it is only left out of the automatic pick.
+    supermode: bool = True
 
     @field_validator("base_url")
     @classmethod
@@ -207,6 +210,8 @@ class KeyUpdate(BaseModel):
     reset_period_hours: int | None = Field(default=None, ge=1, le=720)
     # Where this key's requests go; ``null`` goes back to the provider's endpoint.
     base_url: str | None = None
+    # Whether supermode may pick the models this key serves.
+    supermode: bool | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -241,11 +246,11 @@ class KeyUpdate(BaseModel):
     def _something_to_change(self) -> KeyUpdate:
         editable = {
             "models", "daily_cap", "token_cap", "label", "reset_at", "reset_period_hours",
-            "base_url",
+            "base_url", "supermode",
         }
         if not self.model_fields_set & editable:
             raise ValueError("provide at least one field to change")
-        for required in ("reset_at", "reset_period_hours"):
+        for required in ("reset_at", "reset_period_hours", "supermode"):
             if required in self.model_fields_set and getattr(self, required) is None:
                 raise ValueError(f"{required} cannot be cleared")
         if "models" in self.model_fields_set and self.models is None:
@@ -266,6 +271,8 @@ class KeyRecord(BaseModel):
     token_cap: int | None = None
     label: str | None = None
     base_url: str | None = None
+    # Whether supermode may pick the models this key serves.
+    supermode: bool = True
     state: KeyState
     operator_id: str | None = None
     last_modified_by: str | None = None

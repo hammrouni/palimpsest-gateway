@@ -504,7 +504,11 @@ def test_no_module_level_mutable_state():
     text = pathlib.Path("app/router/failover.py").read_text()
     # No module-level dict/list/set assignment that would leak across requests.
     import ast
+    import gc
 
+    # Background tasks left by earlier tests' closed loops are finalized by the GC; if that
+    # happened inside ast.parse it would fail with a SystemError that has nothing to do with it.
+    gc.collect()
     tree = ast.parse(text)
     for node in tree.body:
         if isinstance(node, ast.Assign):

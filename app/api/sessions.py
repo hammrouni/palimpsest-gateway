@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path
+from fastapi import APIRouter, Depends, Path, Query
 
 from app.api.chat import get_session_store, valid_session_id
 from app.api.deps import get_current_account
@@ -21,9 +21,13 @@ router = APIRouter(prefix="/v1/sessions", tags=["sessions"])
 async def list_sessions(
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     account: Annotated[dict, Depends(get_current_account)],
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict:
     """The caller's live sessions, most recently active first (metadata only)."""
-    sessions = await session_store.list_sessions(account["id"])
+    sessions = await session_store.list_sessions(
+        account["id"], limit=limit, offset=offset
+    )
     return {"object": "list", "data": [{"object": "session", **s} for s in sessions]}
 
 

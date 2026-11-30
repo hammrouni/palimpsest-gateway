@@ -1,23 +1,41 @@
-"""Session records and history. The only module that formats session keys."""
+"""Session records and history. The only module that formats session keys.
+
+History is bounded on purpose: the gateway keeps enough of a conversation to
+resume it on failover, not an archive. Each stored exchange is capped by bytes
+and each session keeps at most ``max_exchanges`` of them, so one client sending
+a very large prompt cannot grow Redis without bound. The sessions index is a
+ZSET scored by last activity, so expiry is one range delete instead of a sweep
+of every member.
+"""
 import json
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Any
 
 from redis.asyncio import Redis
 
+from app.config import get_settings
 from app.core.ids import new_id
 
 logger = logging.getLogger("palimpsest.session")
 
-SESSION_TTL_SECONDS = 604800  # 7 days
+# Fallbacks used when a SessionStore is built without explicit bounds (the
+# settings are authoritative for the application; tests pass their own).
+SESSION_TTL_SECONDS = 48 * 3600  # 48 hours
 SESSION_LOCK_TTL_SECONDS = 30
+MAX_HISTORY_EXCHANGES = 100
+MAX_EXCHANGE_BYTES = 64 * 1024
 
 # Minimum gap between two stale-index sweeps of one account's session set.
 CLEANUP_INTERVAL_SECONDS = 300
+# How many index members one sweep checks for a vanished record.
+CLEANUP_BATCH = 200
+# How many legacy SET members one request moves into the new ZSET.
+MIGRATE_BATCH = 500
 
-# Cap on stored exchanges per session, applied on write and on read.
-MAX_HISTORY_EXCHANGES = 1000
+# Accounts whose legacy index has been fully moved into the ZSET (per process).
+_MIGRATED: set[str] = set()
 
 # Idempotent claim: seed the full record only when the id field is new, so a
 # reader never sees a record with only ``id`` set.
@@ -27,6 +45,51 @@ if created == 1 then
     redis.call('hset', KEYS[1], 'created_at', ARGV[2], 'updated_at', ARGV[2], 'turn_count', '0', 'status', 'active')
 end
 return created
+"""
+
+# Append only if the record still exists, so a delete racing the write cannot
+# resurrect a partial hash. One round trip for the list, the counter and every
+# TTL, and the index score moves with the activity.
+_APPEND_SCRIPT = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 0
+end
+redis.call('RPUSH', KEYS[2], ARGV[1])
+redis.call('LTRIM', KEYS[2], -tonumber(ARGV[2]), -1)
+redis.call('HINCRBY', KEYS[1], 'turn_count', 1)
+redis.call('HSET', KEYS[1], 'updated_at', ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+redis.call('EXPIRE', KEYS[2], ARGV[4])
+redis.call('EXPIRE', KEYS[3], ARGV[4])
+redis.call('ZADD', KEYS[3], ARGV[5], ARGV[6])
+return 1
+"""
+
+# Read metadata and refresh its activity score only when the record exists: a
+# 404 on a foreign or unknown session must not add an id to the index.
+_GET_METADATA_SCRIPT = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return {}
+end
+local record = redis.call('HGETALL', KEYS[1])
+redis.call('ZADD', KEYS[2], ARGV[1], ARGV[2])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('EXPIRE', KEYS[3], ARGV[3])
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+return record
+"""
+
+# Token counters are also written only while the session exists, and always
+# with a TTL: a deleted session must not leave an immortal partial hash.
+_ADD_USAGE_SCRIPT = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 0
+end
+redis.call('HINCRBY', KEYS[1], 'prompt_tokens', ARGV[1])
+redis.call('HINCRBY', KEYS[1], 'completion_tokens', ARGV[2])
+redis.call('HSET', KEYS[1], 'last_model', ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+return 1
 """
 
 
@@ -41,24 +104,139 @@ def _int(value: Any) -> int:
         return 0
 
 
+def _text(value: Any) -> str:
+    return value.decode() if isinstance(value, bytes) else str(value)
+
+
+def _pairs_to_dict(values: Any) -> dict[Any, Any]:
+    """A Lua ``HGETALL`` reply (flat key/value list) as a dict."""
+    if not values:
+        return {}
+    if isinstance(values, dict):
+        return values
+    return {values[index]: values[index + 1] for index in range(0, len(values) - 1, 2)}
+
+
+def _encoded_len(exchange: dict[str, Any]) -> int:
+    """Serialized size in bytes, as Redis will store it."""
+    return len(json.dumps(exchange, ensure_ascii=False, default=str).encode())
+
+
+def _shrink_message(message: dict[str, Any], budget: int) -> dict[str, Any]:
+    """The same message with its bulky parts removed/truncated to ``budget`` bytes.
+
+    The role and any small fields survive; content is cut to a byte budget and
+    non-text parts (base64 images, large tool payloads) are dropped. History is
+    for replay, so a truncated message is still useful where an oversized one
+    cannot be stored.
+    """
+    out = dict(message)
+    role = out.get("role")
+    content = out.get("content")
+
+    if isinstance(content, list):
+        texts = [
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        out["content"] = "\n".join(text for text in texts if isinstance(text, str))
+        content = out["content"]
+    if isinstance(content, str):
+        # UTF-8 can take up to 4 bytes per character; keep well inside budget.
+        limit = max(64, budget // 4)
+        if len(content.encode("utf-8")) > limit:
+            out["content"] = content[:limit] + "…"
+
+    if len(json.dumps(out, ensure_ascii=False, default=str).encode()) <= budget:
+        return out
+
+    # Tool arguments can be arbitrarily large. They are not needed to resume a
+    # conversation, and a later turn without tools strips them anyway.
+    out.pop("tool_calls", None)
+    out.pop("function_call", None)
+    if len(json.dumps(out, ensure_ascii=False, default=str).encode()) <= budget:
+        return out
+
+    # Last resort: keep the role and an empty content, which always fits.
+    return {"role": role} if role else {}
+
+
+def fit_exchange(messages: list[dict[str, Any]], ts: str, budget: int) -> dict[str, Any]:
+    """One stored exchange inside ``budget`` bytes.
+
+    Keeps the current turn (the last user message and what followed it) whole
+    when it fits, then truncates the content of the last one. The resulting
+    exchange is always at most ``budget`` bytes.
+    """
+    current_turn: list[dict[str, Any]] = messages[-2:]
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("role") == "user":
+            current_turn = messages[index:]
+            break
+
+    for candidate in (messages, current_turn):
+        exchange = {"ts": ts, "messages": list(candidate)}
+        if _encoded_len(exchange) <= budget:
+            return exchange
+
+    last = messages[-1] if messages else {"role": "user", "content": ""}
+    base = current_turn or [last]
+    # Keep the current turn's user message (truncated) and the reply, rather
+    # than dropping the prompt and storing only the assistant.
+    room = max(256, budget - 128)
+    shrunk = [_shrink_message(base[0], room), *base[1:]]
+    exchange = {"ts": ts, "messages": shrunk}
+    while _encoded_len(exchange) > budget and room > 64:
+        room //= 2
+        shrunk = [
+            _shrink_message(message, max(64, room // max(1, len(base))))
+            for message in base
+        ]
+        exchange = {"ts": ts, "messages": shrunk}
+    if _encoded_len(exchange) > budget:
+        exchange = {"ts": ts, "messages": [_shrink_message(base[0], 64)]}
+    return exchange
+
+
 class SessionStore:
     """Owner-scoped session CRUD and history. Every method takes account_id first."""
 
-    def __init__(self, redis: Redis, ttl_seconds: int = SESSION_TTL_SECONDS, max_exchanges: int = MAX_HISTORY_EXCHANGES):
+    def __init__(
+        self,
+        redis: Redis,
+        ttl_seconds: int | None = None,
+        max_exchanges: int | None = None,
+        max_exchange_bytes: int | None = None,
+    ):
         """Initialize.
 
         Args:
             redis: Async Redis client
-            ttl_seconds: Session TTL in seconds
+            ttl_seconds: Session TTL in seconds (defaults to the setting)
             max_exchanges: Cap on the history list length
+            max_exchange_bytes: Cap on one stored exchange
         """
+        settings = get_settings()
+        if ttl_seconds is None:
+            ttl_seconds = settings.session_ttl_hours * 3600
+        if max_exchanges is None:
+            max_exchanges = settings.session_max_exchanges
+        if max_exchange_bytes is None:
+            max_exchange_bytes = settings.session_max_exchange_bytes
         if max_exchanges < 1:
             # ltrim(-0, -1) would keep the whole list.
             raise ValueError("max_exchanges must be >= 1")
+        if max_exchange_bytes < 256:
+            raise ValueError("max_exchange_bytes must be >= 256")
         self.redis = redis
         self.ttl_seconds = ttl_seconds
         self.max_exchanges = max_exchanges
+        self.max_exchange_bytes = max_exchange_bytes
         self._create_or_claim_script = redis.register_script(_CREATE_OR_CLAIM_SCRIPT)
+        self._append_script = redis.register_script(_APPEND_SCRIPT)
+        self._add_usage_script = redis.register_script(_ADD_USAGE_SCRIPT)
+        self._get_metadata_script = redis.register_script(_GET_METADATA_SCRIPT)
 
     # Key builders
 
@@ -69,6 +247,10 @@ class SessionStore:
         return f"pgw:user:{account_id}:session:{session_id}:history"
 
     def _sessions_index_key(self, account_id: str) -> str:
+        return f"pgw:user:{account_id}:sessions:z"
+
+    def _legacy_sessions_index_key(self, account_id: str) -> str:
+        """The old SET index, read once and drained into the ZSET."""
         return f"pgw:user:{account_id}:sessions"
 
     def _lock_key(self, account_id: str, session_id: str) -> str:
@@ -91,29 +273,43 @@ class SessionStore:
         if session_id is None:
             session_id = new_id()
 
-        now = datetime.now(UTC).isoformat()
-        key = self._session_key(account_id, session_id)
+        await self._migrate_legacy_index(account_id)
 
-        created = await self._create_or_claim_script(
-            keys=[key], args=[session_id, now]
+        now = datetime.now(UTC)
+        key = self._session_key(account_id, session_id)
+        index_key = self._sessions_index_key(account_id)
+
+        await self._create_or_claim_script(
+            keys=[key], args=[session_id, now.isoformat()]
         )
 
-        index_key = self._sessions_index_key(account_id)
         async with self.redis.pipeline(transaction=True) as pipe:
-            if created:
-                pipe.sadd(index_key, session_id)
+            pipe.zadd(index_key, {session_id: now.timestamp()})
             pipe.expire(key, self.ttl_seconds)
             pipe.expire(self._history_key(account_id, session_id), self.ttl_seconds)
             pipe.expire(index_key, self.ttl_seconds)
-            await pipe.execute()
+            pipe.hgetall(key)
+            reply = await pipe.execute()
+        record = reply[-1]
 
-        record = await self.redis.hgetall(key)
+        try:
+            await self._cleanup_stale_sessions(account_id)
+        except Exception:
+            logger.warning(
+                json.dumps({"event": "stale_session_cleanup_failed", "account_id": account_id}),
+                exc_info=True,
+            )
         return self._decode_dict(record) if record else {}
 
     async def get_metadata(self, account_id: str, session_id: str) -> dict[str, Any] | None:
-        """Session metadata (no history), refreshing its TTL; None if absent."""
+        """Session metadata (no history), refreshing its TTL and recency."""
         key = self._session_key(account_id, session_id)
-        record = await self.redis.hgetall(key)
+        index_key = self._sessions_index_key(account_id)
+
+        raw = await self._get_metadata_script(
+            keys=[key, index_key, self._history_key(account_id, session_id)],
+            args=[time.time(), session_id, self.ttl_seconds],
+        )
 
         # Best effort: a failed sweep never blocks the read.
         try:
@@ -124,25 +320,22 @@ class SessionStore:
                 exc_info=True,
             )
 
-        if not record:
+        if not raw:
             return None
 
-        await self.redis.expire(key, self.ttl_seconds)
-        await self.redis.expire(
-            self._history_key(account_id, session_id), self.ttl_seconds
-        )
-        await self.redis.expire(
-            self._sessions_index_key(account_id), self.ttl_seconds
-        )
-
-        decoded = self._decode_dict(record)
-        try:
-            turn_count = int(decoded.get("turn_count")) if decoded.get("turn_count") else 0
-        except (TypeError, ValueError):
+        decoded = self._decode_dict(_pairs_to_dict(raw))
+        raw_turn = decoded.get("turn_count")
+        turn_count = _int(raw_turn)
+        if raw_turn not in (None, "") and not str(raw_turn).isdigit():
             logger.warning(
-                json.dumps({"event": "turn_count_corrupt", "account_id": account_id, "session_id": session_id})
+                json.dumps(
+                    {
+                        "event": "turn_count_corrupt",
+                        "account_id": account_id,
+                        "session_id": session_id,
+                    }
+                )
             )
-            turn_count = 0
         return {
             "id": decoded.get("id"),
             "created_at": decoded.get("created_at"),
@@ -153,38 +346,35 @@ class SessionStore:
     async def append_exchange(
         self, account_id: str, session_id: str, messages: list[dict[str, Any]]
     ) -> None:
-        """Append one exchange to session history.
+        """Append one exchange to session history, bounded by bytes and count.
 
         Raises:
             SessionNotFoundError: the session was never claimed for this account,
                 so no partial record is created.
         """
-        key = self._session_key(account_id, session_id)
+        now = datetime.now(UTC).isoformat()
+        exchange = fit_exchange(messages, now, self.max_exchange_bytes)
+        payload = json.dumps(exchange, ensure_ascii=False, default=str)
 
-        if not await self.redis.exists(key):
+        appended = await self._append_script(
+            keys=[
+                self._session_key(account_id, session_id),
+                self._history_key(account_id, session_id),
+                self._sessions_index_key(account_id),
+            ],
+            args=[
+                payload,
+                self.max_exchanges,
+                now,
+                self.ttl_seconds,
+                time.time(),
+                session_id,
+            ],
+        )
+        if not appended:
             raise SessionNotFoundError(
                 f"session {session_id!r} not claimed for this account"
             )
-
-        now = datetime.now(UTC).isoformat()
-        exchange = {
-            "ts": now,
-            "messages": messages,
-        }
-
-        hist_key = self._history_key(account_id, session_id)
-
-        # One transaction keeps turn_count in step with the list, and the trim
-        # evicts the oldest entries beyond ``max_exchanges``.
-        async with self.redis.pipeline(transaction=True) as pipe:
-            pipe.rpush(hist_key, json.dumps(exchange))
-            pipe.ltrim(hist_key, -self.max_exchanges, -1)
-            pipe.hincrby(key, "turn_count", 1)
-            pipe.hset(key, "updated_at", now)
-            pipe.expire(key, self.ttl_seconds)
-            pipe.expire(hist_key, self.ttl_seconds)
-            pipe.expire(self._sessions_index_key(account_id), self.ttl_seconds)
-            await pipe.execute()
 
     async def add_usage(
         self,
@@ -198,14 +388,15 @@ class SessionStore:
 
         Skipped when the session no longer exists, so no partial record is created.
         """
-        key = self._session_key(account_id, session_id)
-        if not await self.redis.exists(key):
-            return
-        async with self.redis.pipeline(transaction=True) as pipe:
-            pipe.hincrby(key, "prompt_tokens", prompt_tokens)
-            pipe.hincrby(key, "completion_tokens", completion_tokens)
-            pipe.hset(key, "last_model", model[:64])
-            await pipe.execute()
+        await self._add_usage_script(
+            keys=[self._session_key(account_id, session_id)],
+            args=[
+                prompt_tokens,
+                completion_tokens,
+                model[:64],
+                self.ttl_seconds,
+            ],
+        )
 
     async def read_recent(
         self, account_id: str, session_id: str, count: int = 10
@@ -223,22 +414,21 @@ class SessionStore:
         count = min(count, self.max_exchanges)
 
         hist_key = self._history_key(account_id, session_id)
-        key = self._session_key(account_id, session_id)
+        index_key = self._sessions_index_key(account_id)
 
-        async with self.redis.pipeline(transaction=True) as pipe:
-            pipe.expire(key, self.ttl_seconds)
+        async with self.redis.pipeline(transaction=False) as pipe:
+            pipe.expire(self._session_key(account_id, session_id), self.ttl_seconds)
             pipe.expire(hist_key, self.ttl_seconds)
-            pipe.expire(self._sessions_index_key(account_id), self.ttl_seconds)
-            await pipe.execute()
-
-        items = await self.redis.lrange(hist_key, -count, -1)
+            pipe.expire(index_key, self.ttl_seconds)
+            pipe.zadd(index_key, {session_id: time.time()})
+            pipe.lrange(hist_key, -count, -1)
+            replies = await pipe.execute()
+        items = replies[-1]
 
         out: list[dict[str, Any]] = []
         for item in items:
             try:
-                if isinstance(item, bytes):
-                    item = item.decode()
-                out.append(json.loads(item))
+                out.append(json.loads(_text(item)))
             except (json.JSONDecodeError, TypeError, ValueError):
                 logger.warning(
                     json.dumps(
@@ -252,22 +442,29 @@ class SessionStore:
         return out
 
     async def touch(self, account_id: str, session_id: str) -> None:
-        """Refresh the session's TTL."""
-        key = self._session_key(account_id, session_id)
-        hist_key = self._history_key(account_id, session_id)
+        """Refresh the session's TTL and recency."""
+        index_key = self._sessions_index_key(account_id)
+        async with self.redis.pipeline(transaction=False) as pipe:
+            pipe.expire(self._session_key(account_id, session_id), self.ttl_seconds)
+            pipe.expire(self._history_key(account_id, session_id), self.ttl_seconds)
+            pipe.expire(index_key, self.ttl_seconds)
+            pipe.zadd(index_key, {session_id: time.time()})
+            await pipe.execute()
 
-        await self.redis.expire(key, self.ttl_seconds)
-        await self.redis.expire(hist_key, self.ttl_seconds)
-        await self.redis.expire(
-            self._sessions_index_key(account_id), self.ttl_seconds
-        )
+    async def list_sessions(
+        self, account_id: str, limit: int = 100, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """The owner's live sessions, most recent activity first (metadata only).
 
-    async def list_sessions(self, account_id: str) -> list[dict[str, Any]]:
-        """The owner's live sessions, most recent activity first (metadata only)."""
+        Paged over the activity index, so a caller never asks Redis for every
+        session an account ever had.
+        """
+        limit = max(1, min(limit, 500))
+        offset = max(0, offset)
         index_key = self._sessions_index_key(account_id)
         ids = [
-            raw.decode() if isinstance(raw, bytes) else raw
-            for raw in await self.redis.smembers(index_key)
+            _text(raw)
+            for raw in await self.redis.zrevrange(index_key, offset, offset + limit - 1)
         ]
         if not ids:
             return []
@@ -303,40 +500,98 @@ class SessionStore:
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.delete(self._session_key(account_id, session_id))
             pipe.delete(self._history_key(account_id, session_id))
-            pipe.srem(self._sessions_index_key(account_id), session_id)
+            pipe.zrem(self._sessions_index_key(account_id), session_id)
             deleted, _history, _index = await pipe.execute()
         return bool(deleted)
 
     async def delete_all_sessions(self, account_id: str) -> int:
         """Delete every session the account owns; returns how many were removed."""
         index_key = self._sessions_index_key(account_id)
-        ids = [
-            raw.decode() if isinstance(raw, bytes) else raw
-            for raw in await self.redis.smembers(index_key)
-        ]
+        legacy_key = self._legacy_sessions_index_key(account_id)
         removed = 0
-        for session_id in ids:
-            if await self.delete_session(account_id, session_id):
-                removed += 1
-        await self.redis.delete(index_key)
+
+        # Members not yet moved into the ZSET still own their hashes; drain the
+        # old SET first so an account delete never leaves session data behind.
+        while True:
+            legacy_ids = [
+                _text(raw) for raw in await self.redis.spop(legacy_key, 500)
+            ]
+            if not legacy_ids:
+                break
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for session_id in legacy_ids:
+                    pipe.delete(self._session_key(account_id, session_id))
+                    pipe.delete(self._history_key(account_id, session_id))
+                results = await pipe.execute()
+            removed += sum(1 for pos in range(0, len(results), 2) if results[pos])
+
+        while True:
+            ids = [
+                _text(raw)
+                for raw in await self.redis.zrange(index_key, 0, 499)
+            ]
+            if not ids:
+                break
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for session_id in ids:
+                    pipe.delete(self._session_key(account_id, session_id))
+                    pipe.delete(self._history_key(account_id, session_id))
+                results = await pipe.execute()
+            removed += sum(1 for pos in range(0, len(results), 2) if results[pos])
+            await self.redis.zrem(index_key, *ids)
+        await self.redis.delete(
+            index_key,
+            legacy_key,
+            f"pgw:user:{account_id}:sessions:swept",
+        )
         return removed
 
+    async def _migrate_legacy_index(self, account_id: str) -> None:
+        """Move a bounded batch of the old SET index into the activity ZSET.
+
+        Runs on the request path while the index is migrated, at most
+        ``MIGRATE_BATCH`` members per call, so the one-time cost is spread out
+        instead of a 100k-member block. After the SET is empty the account is
+        remembered for the life of the process.
+        """
+        if account_id in _MIGRATED:
+            return
+        legacy = self._legacy_sessions_index_key(account_id)
+        index_key = self._sessions_index_key(account_id)
+        for _ in range(2):
+            members = await self.redis.spop(legacy, MIGRATE_BATCH)
+            if not members:
+                _MIGRATED.add(account_id)
+                return
+            now = time.time()
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for raw in members:
+                    pipe.zadd(index_key, {_text(raw): now})
+                pipe.expire(index_key, self.ttl_seconds)
+                await pipe.execute()
+
     async def _cleanup_stale_sessions(self, account_id: str) -> None:
-        """Drop expired session IDs from the owner's index.
+        """Drop expired IDs and a bounded batch of vanished records from the index.
 
         Runs on the request path, so it is throttled to once per
-        ``CLEANUP_INTERVAL_SECONDS`` per account and checks all members in one
-        pipelined round trip.
+        ``CLEANUP_INTERVAL_SECONDS`` per account. Expiry is a ZSET range
+        delete; only a small oldest-first batch is checked for a hash that
+        disappeared before its score did.
         """
         swept = await self.redis.set(
-            f"pgw:user:{account_id}:sessions:swept", "1", nx=True, ex=CLEANUP_INTERVAL_SECONDS
+            f"pgw:user:{account_id}:sessions:swept",
+            "1",
+            nx=True,
+            ex=CLEANUP_INTERVAL_SECONDS,
         )
         if not swept:
             return
         index_key = self._sessions_index_key(account_id)
+        await self.redis.zremrangebyscore(
+            index_key, "-inf", time.time() - self.ttl_seconds
+        )
         member_ids = [
-            raw.decode() if isinstance(raw, bytes) else raw
-            for raw in await self.redis.smembers(index_key)
+            _text(raw) for raw in await self.redis.zrange(index_key, 0, CLEANUP_BATCH - 1)
         ]
         if not member_ids:
             return
@@ -346,16 +601,20 @@ class SessionStore:
         alive = await pipe.execute()
         stale = [sid for sid, exists in zip(member_ids, alive, strict=True) if not exists]
         if stale:
-            await self.redis.srem(index_key, *stale)
+            await self.redis.zrem(index_key, *stale)
 
     async def live_session_count(self) -> int:
         """Session records across all accounts (history, lock and index keys excluded)."""
         count = 0
-        async for raw in self.redis.scan_iter(match="pgw:user:*:session:*", count=500):
-            key = raw.decode() if isinstance(raw, bytes) else raw
-            if key.endswith((":history", ":lock")):
-                continue
-            count += 1
+        async for raw in self.redis.scan_iter(
+            match="pgw:user:*:sessions:z", count=500
+        ):
+            count += int(await self.redis.zcard(_text(raw)))
+        # Members not yet migrated from the old SET index still count.
+        async for raw in self.redis.scan_iter(
+            match="pgw:user:*:sessions", count=500
+        ):
+            count += int(await self.redis.scard(_text(raw)))
         return count
 
     def _decode_dict(self, data: dict[Any, Any]) -> dict[str, Any]:
@@ -363,8 +622,6 @@ class SessionStore:
         if not data:
             return {}
         return {
-            (k.decode() if isinstance(k, bytes) else k): (
-                v.decode() if isinstance(v, bytes) else v
-            )
+            (_text(k)): (_text(v))
             for k, v in data.items()
         }

@@ -75,6 +75,8 @@ class PoolKeyRecordResponse(BaseModel):
     token_cap: int | None = None
     label: str | None = None
     base_url: str | None = None
+    # Whether supermode may pick the models this key serves.
+    supermode: bool = True
     state: str
     operator_id: str | None = None
     last_modified_by: str | None = None

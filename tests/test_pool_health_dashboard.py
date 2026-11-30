@@ -6,13 +6,16 @@ identifiers out of an operator view.
 """
 from __future__ import annotations
 
+import json
 import re
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fakeredis.aioredis import FakeRedis
 from httpx import AsyncClient
 
-from app.pool.events import append_failover_event, build_failover_event
+from app.pool.events import _EVENTS_KEY, append_failover_event, build_failover_event
+from app.pool.limits import record_observed
 from app.pool.models import KeyCreate, Provider
 from app.pool.registry import PoolRegistry
 from app.settlement.read import utilization_view
@@ -65,6 +68,8 @@ _API_PATHS = {
     "/v1/sessions",
     "/v1/sessions/{session_id}",
     "/v1/operator/pool/failover-events",
+    "/v1/operator/pool/unavailable-models",
+    "/v1/operator/pool/unavailable-models/clear",
     "/v1/operator/pool/keys",
     "/v1/operator/pool/keys/{key_id}",
     "/v1/operator/pool/available-models",
@@ -212,6 +217,64 @@ async def test_utilization_pct_is_null_when_no_key_is_capped(
     assert aggregate["total_remaining"] is None
 
 
+@pytest.mark.asyncio
+async def test_utilization_shows_the_limits_the_provider_reported(
+    async_client: AsyncClient, fake_redis: FakeRedis, operator_headers: dict[str, str]
+):
+    """The page reads the free rate-limit headers; it never calls the provider for them."""
+    record = await PoolRegistry(fake_redis).create(
+        KeyCreate(provider=Provider.OPENAI, models=["gpt-4o-mini"], key="sk-limits")
+    )
+    await record_observed(
+        fake_redis,
+        record.id,
+        {
+            "x-ratelimit-limit-requests": "100",
+            "x-ratelimit-remaining-requests": "37",
+            "x-ratelimit-reset-requests": "30s",
+        },
+    )
+
+    response = await async_client.get(UTILIZATION_PATH, headers=operator_headers)
+    limits = response.json()["keys"][0]["provider_limits"]
+
+    assert limits["requests"]["limit"] == 100
+    assert limits["requests"]["remaining"] == 37
+    assert limits["requests"]["reset_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_paused_model_is_listed_and_can_be_cleared(
+    async_client: AsyncClient, fake_redis: FakeRedis, operator_headers: dict[str, str]
+):
+    registry = PoolRegistry(fake_redis)
+    record = await registry.create(
+        KeyCreate(provider=Provider.OPENAI, models=["gpt-4o-mini"], key="sk-paused")
+    )
+    await registry.mark_cooldown(
+        record.id, model="gpt-4o-mini", seconds=600, reason="model_unavailable"
+    )
+
+    listing = await async_client.get(
+        "/v1/operator/pool/unavailable-models", headers=operator_headers
+    )
+    assert listing.status_code == 200
+    rows = listing.json()["data"]
+    assert rows[0]["model"] == "gpt-4o-mini"
+    assert rows[0]["keys"] == 1
+    assert rows[0]["reason"] == "model_unavailable"
+
+    cleared = await async_client.post(
+        "/v1/operator/pool/unavailable-models/clear",
+        json={"model": "gpt-4o-mini"},
+        headers=operator_headers,
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["cleared"] == 1
+    view = (await async_client.get(UTILIZATION_PATH, headers=operator_headers)).json()
+    assert view["keys"][0]["cooling_models"] == []
+
+
 # -- failover events ---------------------------------------------------------
 
 
@@ -284,6 +347,24 @@ async def test_next_before_is_null_at_the_tail(async_client, fake_redis, operato
     response = await async_client.get(f"{EVENTS_PATH}?limit=50", headers=operator_headers)
 
     assert response.json()["next_before"] is None
+
+
+@pytest.mark.asyncio
+async def test_events_older_than_the_retention_are_not_served(
+    async_client: AsyncClient, fake_redis: FakeRedis, operator_headers: dict[str, str]
+):
+    """The list is bounded by age as well as size, so old history cannot slow a page."""
+    stale = (datetime.now(UTC) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    await fake_redis.lpush(
+        _EVENTS_KEY,
+        json.dumps({**_event(0, "success", 200), "ts": stale + ".000000000+00:00"}),
+    )
+    await append_failover_event(_event(1, "success", 200), redis=fake_redis, max_size=1000)
+
+    response = await async_client.get(f"{EVENTS_PATH}?limit=50", headers=operator_headers)
+    events = response.json()["events"]
+
+    assert [event["request_id"] for event in events] == ["req-1"]
 
 
 @pytest.mark.asyncio

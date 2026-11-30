@@ -16,6 +16,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
+from redis.exceptions import (
+    BusyLoadingError,
+)
+from redis.exceptions import (
+    ConnectionError as RedisConnectionError,
+)
+from redis.exceptions import (
+    TimeoutError as RedisTimeoutError,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.alerts import alert_loop
@@ -38,14 +47,18 @@ from app.api.sessions import router as sessions_router
 from app.config import apply_persisted_overrides, get_settings
 from app.core.ids import new_id
 from app.errors import GatewayError
+from app.logging.request_logger import log_request
 from app.pool.models import KeyCreate
 from app.pool.registry import DuplicateKeyError, PoolRegistry
 from app.store.config import ConfigStore
 from app.store.operator import OperatorStore
 from app.store.redis_store import RedisStore
+from app.usage.stats import UNAUTHENTICATED
+from app.usage.store import UsageStore
 from app.usage.store import drain as drain_usage
 
 _CLIENT_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_CHAT_PATH = "/v1/chat/completions"
 
 
 def _request_id_header(request: Request) -> dict[str, str]:
@@ -54,6 +67,101 @@ def _request_id_header(request: Request) -> dict[str, str]:
     if not incoming or not _CLIENT_REQUEST_ID.fullmatch(incoming):
         incoming = new_id()
     return {"X-Request-ID": incoming}
+
+
+def _error_outcome(status_code: int, code: str | None) -> str:
+    """The outcome token for an error no request path has recorded yet."""
+    if status_code == 401:
+        return "rejected_401"
+    if status_code == 403:
+        return "rejected_403"
+    if status_code == 404:
+        return "rejected_404"
+    if status_code == 405:
+        return "rejected_405"
+    if status_code == 422:
+        return "rejected_422"
+    if status_code == 429:
+        return "rejected_rate_limit"
+    if status_code >= 500:
+        return "error_5xx"
+    return "error_4xx"
+
+
+async def _record_unlogged_chat_error(
+    request: Request, status_code: int, request_id: str, code: str | None = None
+) -> None:
+    """Record a chat request that failed before its own handler could log it.
+
+    Authentication and malformed-body failures never reach the chat handler, so
+    without this they were absent from the request log, the day counters and the
+    dashboard's error charts. Every other terminal path marks the request as
+    already recorded, so nothing is counted twice.
+    """
+    if request.url.path != _CHAT_PATH:
+        return
+    state = request.state
+    if getattr(state, "usage_recorded", False):
+        return
+    state.usage_recorded = True
+    store = getattr(request.app.state, "store", None)
+    if store is None:
+        return
+    started = getattr(state, "started", None)
+    latency_ms = int((time.monotonic() - started) * 1000) if started else 0
+    model = str(getattr(state, "requested_model", "unknown"))[:120]
+    account_id = str(getattr(state, "account_id", UNAUTHENTICATED))
+    outcome = _error_outcome(status_code, code)
+    try:
+        log_request(
+            request_id=request_id,
+            account_id=account_id,
+            session_id="-",
+            model=model,
+            status_code=status_code,
+            latency_ms=latency_ms,
+            outcome=outcome,
+        )
+        await UsageStore(store.redis).record_request(
+            request_id=request_id,
+            account_id=account_id,
+            session_id=None,
+            model=model,
+            status_code=status_code,
+            outcome=outcome,
+            latency_ms=latency_ms,
+            stream=False,
+            attempts=0,
+            prompt_tokens=None,
+            completion_tokens=None,
+        )
+    except Exception:
+        logging.getLogger("palimpsest.requests").warning(
+            "could not record a rejected chat request", exc_info=True
+        )
+
+
+async def _retry_while_loading(operation, *, attempts: int = 30, delay: float = 1.0):
+    """Run a startup Redis read, retrying while Redis loads its dataset.
+
+    A restart with a multi-gigabyte RDB answers ``BUSY`` for tens of seconds.
+    Treating that as fatal made the gateway exit and restart-loop, extending
+    the outage past the Redis recovery. Retry instead, then fail loudly.
+    """
+    log = logging.getLogger("palimpsest.app")
+    for attempt in range(1, attempts + 1):
+        try:
+            return await operation()
+        except (BusyLoadingError, RedisConnectionError, RedisTimeoutError):
+            if attempt == attempts:
+                raise
+            if attempt == 1 or attempt % 5 == 0:
+                log.warning(
+                    "Redis is unavailable or loading its dataset; retrying startup (%s/%s)",
+                    attempt,
+                    attempts,
+                )
+            await asyncio.sleep(delay)
 
 
 async def init_store(app: FastAPI) -> None:
@@ -65,17 +173,24 @@ async def init_store(app: FastAPI) -> None:
     )
     app.state.store = RedisStore(redis_client)
 
+    # A restarting Redis can answer BUSY for a while; wait for it.
+    await _retry_while_loading(redis_client.ping)
+
     # Operator overrides survive a restart.
-    overrides = await ConfigStore(redis_client).get_overrides()
+    overrides = await _retry_while_loading(
+        lambda: ConfigStore(redis_client).get_overrides()
+    )
     if overrides:
         apply_persisted_overrides(overrides)
 
     # Only the key's ciphertext and hash are persisted, never the raw value.
     bootstrap_key = os.environ.get("PALIMPSEST_GATE_OPERATOR_KEY")
     if bootstrap_key:
-        await OperatorStore(redis_client).seed_bootstrap_key(bootstrap_key)
+        await _retry_while_loading(
+            lambda: OperatorStore(redis_client).seed_bootstrap_key(bootstrap_key)
+        )
 
-    await seed_provider_key(redis_client)
+    await _retry_while_loading(lambda: seed_provider_key(redis_client))
 
 
 async def seed_provider_key(redis_client) -> None:
@@ -106,6 +221,9 @@ async def seed_provider_key(redis_client) -> None:
         log.info("added PALIMPSEST_PROVIDER_API_KEY to the pool for model %s", settings.provider_model)
     except DuplicateKeyError:
         pass
+    except (BusyLoadingError, RedisConnectionError, RedisTimeoutError):
+        # Let the startup retry see it: the key was not added yet.
+        raise
     except Exception:
         log.error("failed to add PALIMPSEST_PROVIDER_API_KEY to the pool", exc_info=True)
 
@@ -258,6 +376,22 @@ def create_app() -> FastAPI:
         """Liveness probe."""
         return {"status": "ok"}
 
+    @app.get("/readyz", include_in_schema=False)
+    async def readiness_check() -> Response:
+        """Readiness probe: the process is up *and* Redis answers.
+
+        Liveness stays true during a Redis outage so the container is not
+        restarted into a loop; a proxy can use this endpoint to stop sending
+        traffic while settlement and session writes cannot work.
+        """
+        try:
+            await asyncio.wait_for(app.state.store.redis.ping(), timeout=2)
+        except Exception:
+            return JSONResponse(
+                status_code=503, content={"status": "unavailable", "redis": "unreachable"}
+            )
+        return JSONResponse(status_code=200, content={"status": "ok", "redis": "ok"})
+
     @app.get("/")
     async def root() -> dict[str, str]:
         """Service info."""
@@ -294,11 +428,14 @@ def create_app() -> FastAPI:
     @app.exception_handler(GatewayError)
     async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResponse:
         """Render a ``GatewayError`` in the OpenAI error envelope."""
+        headers = {**_request_id_header(request), **(exc.headers or {})}
+        request_id = headers.get("X-Request-ID") or new_id()
+        await _record_unlogged_chat_error(request, exc.status_code, request_id, exc.code)
         return JSONResponse(
             status_code=exc.status_code,
             content=_envelope(exc.type, exc.message, exc.code, exc.param),
             # The route's own X-Request-ID wins over a generated one.
-            headers={**_request_id_header(request), **(exc.headers or {})},
+            headers=headers,
         )
 
     @app.exception_handler(RequestValidationError)
@@ -306,13 +443,17 @@ def create_app() -> FastAPI:
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
         """Malformed request bodies: 422 in the OpenAI envelope."""
+        headers = _request_id_header(request)
+        await _record_unlogged_chat_error(
+            request, 422, headers["X-Request-ID"], "invalid_request"
+        )
         return JSONResponse(
             status_code=422,
             content=_envelope(
                 "invalid_request_error", _validation_message(exc), "invalid_request",
                 _validation_param(exc),
             ),
-            headers=_request_id_header(request),
+            headers=headers,
         )
 
     @app.exception_handler(StarletteHTTPException)
@@ -320,6 +461,10 @@ def create_app() -> FastAPI:
         """Framework HTTP errors (404/405/...) in the OpenAI envelope."""
         code = {404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "http_error")
         client_error = exc.status_code < 500
+        headers = {**(exc.headers or {}), **_request_id_header(request)}
+        await _record_unlogged_chat_error(
+            request, exc.status_code, headers["X-Request-ID"], code
+        )
         return JSONResponse(
             status_code=exc.status_code,
             content=_envelope(
@@ -327,7 +472,7 @@ def create_app() -> FastAPI:
                 str(exc.detail) if client_error else "Internal error.",
                 code,
             ),
-            headers={**(exc.headers or {}), **_request_id_header(request)},
+            headers=headers,
         )
 
     @app.exception_handler(Exception)
@@ -336,10 +481,14 @@ def create_app() -> FastAPI:
         logging.getLogger("palimpsest.app").error(
             "unhandled exception on %s %s", request.method, request.url.path, exc_info=exc
         )
+        headers = _request_id_header(request)
+        await _record_unlogged_chat_error(
+            request, 500, headers["X-Request-ID"], "internal_error"
+        )
         return JSONResponse(
             status_code=500,
             content=_envelope("api_error", "Internal error.", "internal_error"),
-            headers=_request_id_header(request),
+            headers=headers,
         )
 
     return app

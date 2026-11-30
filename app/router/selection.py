@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from app.pool.limits import get_observed_many, quota_blocked_until
-from app.pool.models import KeyRecord, Provider, window_bounds
+from app.pool.models import KeyRecord, KeyState, Provider, window_bounds
 from app.pool.registry import PoolRegistry
 from app.router.learning import keys_at_learned_limit
 
@@ -57,19 +57,22 @@ async def _remaining_by_id(
     if not records:
         return {}
 
+    # Only capped keys need their counters: 12 of the 17 keys in a typical pool
+    # are uncapped, and two GETs each would be pure overhead.
+    capped = [record for record in records if record.daily_cap is not None]
+    remaining: dict[str, int | None] = {record.id: None for record in records}
+    if not capped:
+        return remaining
+
     pipe = registry.redis.pipeline(transaction=False)
-    for record in records:
+    for record in capped:
         pipe.get(_used_counter_key(record.id))
         pipe.get(_used_reset_at_key(record.id))
     raw = await pipe.execute()
 
     now = datetime.now(UTC)
-    remaining: dict[str, int | None] = {}
-    for i, record in enumerate(records):
+    for i, record in enumerate(capped):
         cap = record.daily_cap
-        if cap is None:
-            remaining[record.id] = None
-            continue
         used_raw, stamped_raw = raw[2 * i], raw[2 * i + 1]
         try:
             used = max(0, int(used_raw or 0))
@@ -94,12 +97,120 @@ async def _quota_blocked_by_id(registry: PoolRegistry, records: list[KeyRecord])
     return {key_id: quota_blocked_until(obs, now) is not None for key_id, obs in observed.items()}
 
 
+def _capped_key(c: Candidate) -> tuple:
+    return (-c.remaining_cap, c.key_id)
+
+
+def _uncapped_key(c: Candidate, preferred_provider: Provider | None) -> tuple:
+    preferred_first = 0 if c.provider == preferred_provider else 1
+    return (preferred_first, c.key_id)
+
+
+def _order_candidates(
+    capped: list[Candidate],
+    uncapped: list[Candidate],
+    preferred_provider: Provider | None,
+    full: set[str],
+) -> list[Candidate]:
+    """Capped keys by headroom, then uncapped; keys at their learned limit last."""
+    if preferred_provider is not None:
+        tier1 = sorted(
+            (c for c in capped if c.provider == preferred_provider), key=_capped_key
+        )
+        tier2 = sorted(
+            (c for c in capped if c.provider != preferred_provider), key=_capped_key
+        )
+    else:
+        tier1 = []
+        tier2 = sorted(capped, key=_capped_key)
+    tier3 = sorted(uncapped, key=lambda c: _uncapped_key(c, preferred_provider))
+    ordered = [*tier1, *tier2, *tier3]
+    if not full:
+        return ordered
+    return [c for c in ordered if c.key_id not in full] + [
+        c for c in ordered if c.key_id in full
+    ]
+
+
+async def candidates_for_targets(
+    registry: PoolRegistry,
+    targets: dict[str, tuple[str, Provider | None]],
+    records: list[KeyRecord],
+    excluded: frozenset[str] = frozenset(),
+    preferred_provider: Provider | None = None,
+    allowed_keys: frozenset[str] | None = None,
+) -> dict[str, list[Candidate]]:
+    """The candidate list of several ``(model, provider)`` targets, in one set of reads.
+
+    ``select_candidates`` answers one target; supermode ranks a whole pool. Asking
+    it per model repeated the same pool-wide reads (routable keys, used counters,
+    observed rate limits, learned limits) once per model, so the ranking cost grew
+    with the number of models. Here the expensive reads happen once and only the
+    per-target filtering is repeated.
+
+    A target's provider may be ``None`` to mean "any provider". ``allowed_keys``
+    limits the keys considered without changing what a shared model list means:
+    supermode passes the keys it may use, but the model list still comes from
+    the whole pool.
+    """
+    serving = registry.serving_models(records)
+    eligible: dict[str, list[KeyRecord]] = {}
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for name, (model, provider) in targets.items():
+        keys = [
+            record
+            for record in records
+            if record.state == KeyState.ACTIVE
+            and record.id not in excluded
+            and (allowed_keys is None or record.id in allowed_keys)
+            and (provider is None or record.provider == provider)
+            and model in serving[record.id]
+        ]
+        eligible[name] = keys
+        pairs.extend((record.id, model) for record in keys)
+        seen.update(record.id for record in keys)
+
+    paused = await registry.model_paused_many(pairs)
+    open_records: dict[str, list[KeyRecord]] = {}
+    universe: list[KeyRecord] = []
+    for name, (model, _provider) in targets.items():
+        open_records[name] = [
+            record for record in eligible[name] if (record.id, model) not in paused
+        ]
+        universe.extend(open_records[name])
+
+    # One key can serve several targets; read its counters and observed limit once.
+    unique_universe = list({record.id: record for record in universe}.values())
+    remaining_by_id = await _remaining_by_id(registry, unique_universe)
+    quota_blocked = await _quota_blocked_by_id(registry, unique_universe)
+    full = await keys_at_learned_limit(registry.redis, sorted(seen))
+
+    out: dict[str, list[Candidate]] = {}
+    for name in targets:
+        capped: list[Candidate] = []
+        uncapped: list[Candidate] = []
+        for record in open_records[name]:
+            if quota_blocked.get(record.id, False):
+                continue
+            remaining = remaining_by_id[record.id]
+            if remaining == 0:
+                continue
+            candidate = Candidate(
+                key_id=record.id, provider=record.provider, remaining_cap=remaining
+            )
+            (uncapped if remaining is None else capped).append(candidate)
+        out[name] = _order_candidates(capped, uncapped, preferred_provider, full)
+    return out
+
+
 async def select_candidates(
     registry: PoolRegistry,
     model: str,
     excluded: frozenset[str] = frozenset(),
     preferred_provider: Provider | None = None,
     records: list[KeyRecord] | None = None,
+    only_provider: Provider | None = None,
 ) -> list[Candidate]:
     """The deterministic, ordered candidate list (never raises).
 
@@ -112,52 +223,15 @@ async def select_candidates(
     Keys that already sent their learned requests-per-minute this minute (see
     ``app.router.learning``) go last, so traffic goes to keys with room first.
     """
-    routable = await registry.routable_keys(model=model, records=records)
-    universe = [record for record in routable if record.id not in excluded]
-
-    remaining_by_id = await _remaining_by_id(registry, universe)
-    quota_blocked = await _quota_blocked_by_id(registry, universe)
-
-    capped: list[Candidate] = []
-    uncapped: list[Candidate] = []
-    for record in universe:
-        # Skip keys whose observed rate limit has not reset yet
-        if quota_blocked.get(record.id, False):
-            continue
-
-        remaining = remaining_by_id[record.id]
-        if remaining == 0:
-            continue
-        candidate = Candidate(
-            key_id=record.id, provider=record.provider, remaining_cap=remaining
-        )
-        (uncapped if remaining is None else capped).append(candidate)
-
-    def _capped_key(c: Candidate) -> tuple:
-        return (-c.remaining_cap, c.key_id)
-
-    if preferred_provider is not None:
-        tier1 = sorted(
-            (c for c in capped if c.provider == preferred_provider), key=_capped_key
-        )
-        tier2 = sorted(
-            (c for c in capped if c.provider != preferred_provider), key=_capped_key
-        )
-    else:
-        tier1 = []
-        tier2 = sorted(capped, key=_capped_key)
-
-    def _uncapped_key(c: Candidate) -> tuple:
-        preferred_first = 0 if c.provider == preferred_provider else 1
-        return (preferred_first, c.key_id)
-
-    tier3 = sorted(uncapped, key=_uncapped_key)
-
-    ordered = [*tier1, *tier2, *tier3]
-    full = await keys_at_learned_limit(registry.redis, [c.key_id for c in ordered])
-    if not full:
-        return ordered
-    return [c for c in ordered if c.key_id not in full] + [c for c in ordered if c.key_id in full]
+    records = records if records is not None else await registry.list()
+    by_target = await candidates_for_targets(
+        registry,
+        {"": (model, only_provider)},
+        records,
+        excluded=excluded,
+        preferred_provider=preferred_provider,
+    )
+    return by_target[""]
 
 
 async def select(
@@ -165,9 +239,11 @@ async def select(
     model: str,
     excluded: frozenset[str] = frozenset(),
     preferred_provider: Provider | None = None,
+    only_provider: Provider | None = None,
 ) -> Candidate | None:
     """The first candidate, or ``None`` when there is none (never raises)."""
     candidates = await select_candidates(
-        registry, model, excluded=excluded, preferred_provider=preferred_provider
+        registry, model, excluded=excluded, preferred_provider=preferred_provider,
+        only_provider=only_provider,
     )
     return candidates[0] if candidates else None

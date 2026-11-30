@@ -12,6 +12,101 @@ drift. The running version is shown in the dashboard's **System** section and in
 
 ## [Unreleased]
 
+### Added
+- Pool keys carry a **Supermode** flag. A key turned off still serves direct requests,
+  but supermode no longer picks any of its models. Set it when adding or editing a key;
+  the Pool Keys table shows the state, and the ranking names `supermode_off` as the reason
+  a model was left out.
+- `GET /v1/operator/pool/unavailable-models` lists models paused on at least one key,
+  merged across keys with provider, key count, reason and time remaining.
+  `POST /v1/operator/pool/unavailable-models/clear` lifts one model's pauses on every
+  key that serves it (or one provider's keys), so a wrong 24-hour pause no longer needs
+  one edit per key. Both are audited; the Utilization page gets a *Clear pause* action.
+- The Utilization page shows the rate-limit headroom the provider itself reported on
+  each key's last request (requests/tokens left, reset and Retry-After), parsed from the
+  free response headers. No extra provider call is made.
+- `PALIMPSEST_FAILOVER_EVENT_RETENTION_HOURS` (default 168): failover events older than
+  this are pruned and never served. The dashboard also keeps at most 500 loaded events,
+  so "Load older" cannot make the tab slower forever, and key names are resolved through
+  one map per draw instead of a search per row.
+
+### Fixed
+- The **Use in Supermode** switch on a pool key now sticks. The flag was stored correctly
+  but dropped from the key record the API returned, so the dashboard drew the key as "On"
+  again the moment it was saved and the operator's change looked lost.
+- Authentication failures (401), malformed bodies (422) and any other chat error raised
+  before the request handler could log itself are now recorded in the request log, the
+  day counters and the usage statistics, so they appear in the Requests page and the
+  error charts. Every other terminal path marks the request as recorded, so nothing is
+  counted twice.
+- A 404 pauses a model only on keys that actually list it, instead of planting an
+  invisible pause on every key of the provider.
+- Streaming turns now finish under a shielded scope: persistence, settlement and the
+  session-lock release happen before `[DONE]`, so a client that disconnects as soon as it
+  sees `[DONE]` can no longer drop the exchange, the usage record or leave the session
+  locked. Aborts mid-reply still settle and log.
+- Time-to-first-token is recorded on the first forwarded chunk (it was declared and read
+  but never assigned, so the metric was always empty).
+- Failover context rebuilds read only the turns they replay (`VERBATIM_TURNS_N`), not up
+  to 1000 stored exchanges, and a turn whose client resends its own history skips the
+  stored-history read entirely.
+- Startup retries Redis reads while the server is loading its dataset (`BUSY`) or briefly
+  unreachable, instead of exiting and restarting in a loop. A new `/readyz` reports 503
+  while Redis cannot answer; `/healthz` stays a liveness probe.
+- Session token counters and `last_used_at` are written conditionally in one script, so a
+  delete racing the write cannot recreate an immortal partial hash.
+- Exclusion markers and token carry-over are compare-and-set scripts: a short cooldown can
+  no longer replace a live exhaustion, and a concurrent token increment is never lost.
+- Settlement clamps the counter at the key's daily cap instead of overshooting it.
+- The circuit breaker allows exactly one half-open probe (other callers stay blocked) and
+  a straggler success can no longer close a breaker that is still open.
+- A 403 flagged by moderation is a fatal 400 for that request (no key or model pause); a
+  region/country restriction pauses only that model on that key. The uncommitted
+  classifier change that treated both as transient is superseded.
+- A 422 invalid session ID now writes the request-log/usage record like every other
+  terminal path, and a Redis fault between admission and the lock refunds the unit and
+  records a 503 instead of an unlogged 500.
+- Dashboard charts and the Live Flow diagram no longer scale with the window: every SVG
+  was drawn in a fixed viewBox inside a full-width element, so on a wide screen the axis
+  text, labels and nodes grew until the chart spilled out of its panel. Charts are now
+  drawn at their real pixel width and repainted on resize, and the Live Flow diagram
+  spreads its columns across the panel at a fixed label size.
+- Live Flow shows a **Traffic, last two minutes** chart: requests started, answers
+  returned and failures per second, drawn from the calls the page already keeps, and
+  repainted once a second at the panel width.
+- Requests and failures no longer share one y axis. Requests run in the thousands and
+  errors in the tens, so the error line sat on zero and the chart read as "no errors"
+  while the request log had them. The volume keeps the top chart; failed provider tries,
+  errors and throttled requests get their own scale under it. The failures chart also
+  shows failed provider tries, the red "Failed tries" column of the request log, so the
+  chart matches what the log shows.
+
+### Changed
+- Supermode's ranking reads the pool once for all targets (used counters, observed rate
+  limits, model pauses and learned limits) instead of once per model, and a tie now goes
+  to the model with more ready keys before capacity. A large model catalogue no longer
+  makes the pick slower.
+- Live Flow: an Errors KPI, a *Only failures* filter on the "now" list, a richer in-flight
+  table (asked-for model, current stage, tries) and a quiet-period hint. The last-event
+  age is shown instead of leaving a stalled feed looking live.
+- Session storage is bounded: exchanges are capped by bytes
+  (`SESSION_MAX_EXCHANGE_BYTES`, default 64 KiB), a session by exchange count
+  (`SESSION_MAX_EXCHANGES`, default 100) and idle time (`SESSION_TTL_HOURS`, default 48).
+  The session index is a ZSET scored by last activity, so expiry is one range delete; the
+  old SET index is drained into it in small batches. `GET /v1/sessions` is paged
+  (`limit`/`offset`).
+- The pool key list is cached in-process for `POOL_CACHE_SECONDS` (default 1 s) and
+  invalidated by every registry write; only capped keys are queried for remaining quota;
+  utilization reads all counters in one pipeline; `last_used_at` is throttled to one write
+  a minute per key.
+- Moderation/region regexes are split in the classifier; usage marker keys hash the
+  client-supplied model name so it cannot mint unbounded Redis keys.
+- The Compose Redis service caps memory (currently 12 GiB, above the legacy working set;
+  lower it to 2 GiB once the old 7-day sessions have expired) with `noeviction`; the
+  gateway passes the new session and cache settings through.
+- `anyio` is now a direct dependency (the streaming finalizer relies on its shielded
+  cancel scope).
+
 ## [1.3.1] - 2026-11-20
 
 ### Changed

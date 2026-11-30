@@ -15,6 +15,9 @@ const AVAILABLE_MODELS_PATH = '/v1/operator/pool/available-models';
 const UTILIZATION_PATH = '/v1/operator/pool/utilization';
 const EVENTS_PATH = '/v1/operator/pool/failover-events';
 const EVENTS_PAGE_SIZE = 50;
+/* Events held in the page. The server prunes old ones; the browser keeps a
+   bounded newest slice so "Load older" cannot make the tab slower forever. */
+const EVENTS_MAX_LOADED = 500;
 const ACCOUNTS_PATH = '/operator/v1/accounts';
 const CREATE_ACCOUNT_PATH = '/v1/accounts';
 const CONFIG_PATH = '/operator/v1/config';
@@ -75,6 +78,7 @@ const POOL_KEY_COLUMNS = [
   { key: 'models', label: 'Models' },
   { key: 'key_hint', label: 'Key hint' },
   { key: 'state', label: 'State' },
+  { key: 'supermode', label: 'Supermode' },
   { key: 'daily_cap', label: 'Request cap', numeric: true },
   { key: 'token_cap', label: 'Token cap', numeric: true },
   { key: 'next_reset_at', label: 'Next reset', date: true },
@@ -1161,6 +1165,11 @@ function buildEditForm(record, modal) {
   const picker = buildModelPicker(models, () =>
     apiFetch(keyActionPath(record.id, '/available-models'))
   );
+  /* Opt-out: an off key still serves direct requests, but supermode never
+     picks one of its models. */
+  const supermode = el('input');
+  supermode.type = 'checkbox';
+  supermode.checked = record.supermode !== false;
 
   form.append(
     labelled('Name (empty = provider and key hint)', name),
@@ -1171,7 +1180,8 @@ function buildEditForm(record, modal) {
     labelled('Token cap per window (empty = unlimited)', tokens),
     labelled('Next reset (your local time)', resetAt),
     scheduleButtons(resetAt),
-    labelled('Window length (hours)', period)
+    labelled('Window length (hours)', period),
+    labelled('Use in Supermode', supermode)
   );
   form.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -1202,6 +1212,7 @@ function buildEditForm(record, modal) {
             models: list,
             daily_cap: capText === '' ? null : Number(capText),
             token_cap: tokens.value.trim() === '' ? null : Number(tokens.value),
+            supermode: supermode.checked,
           }),
         });
         replaceRecord(updated);
@@ -1599,6 +1610,12 @@ function drawPoolKeysTable() {
       const cell = el('td');
       if (column.key === 'state') {
         cell.append(el('span', 'badge badge--' + record.state, STATE_LABELS[record.state] || record.state));
+      } else if (column.key === 'supermode') {
+        const on = record.supermode !== false;
+        cell.append(el('span', 'badge badge--' + (on ? 'active' : 'suspended'), on ? 'On' : 'Off'));
+        if (!on) {
+          cell.title = 'Direct requests still use this key; supermode skips its models';
+        }
       } else {
         const formatted = formatCell(column, record);
         if (column.key === 'models') {
@@ -1772,6 +1789,9 @@ function addKeyPayload(fields) {
   const resetHours = fields.resetPeriodHours.value.trim();
   if (resetHours !== '') {
     payload.reset_period_hours = Number(resetHours);
+  }
+  if (fields.supermode) {
+    payload.supermode = fields.supermode.checked;
   }
 
   return payload;
@@ -2058,6 +2078,9 @@ function buildAddForm(modal) {
   resetPeriodHours.max = '720';
   resetPeriodHours.placeholder = '24';
 
+  const supermode = control('input', 'supermode', 'checkbox');
+  supermode.checked = true;
+
   /* Before the key exists in the pool, the provider is asked with the key the
      operator just pasted; it is used for that one request and not kept. */
   const picker = buildModelPicker(models, async () => {
@@ -2101,6 +2124,7 @@ function buildAddForm(modal) {
     labelled('Token cap per window', tokenCap),
     labelled('Resets at', resetAt),
     labelled('Reset period (hours)', resetPeriodHours),
+    labelled('Use in Supermode', supermode),
     scheduleButtons(resetAt)
   );
 
@@ -2120,6 +2144,7 @@ function buildAddForm(modal) {
         tokenCap,
         resetAt,
         resetPeriodHours,
+        supermode,
       });
     } catch (err) {
       modal.status.report(err.param ? err.param + ': ' + err.message : err.message, 'error');
@@ -2523,6 +2548,142 @@ function budgetCell(used, cap, unit) {
   return cell;
 }
 
+/* What the provider's own headers said on this key's last request. The gateway
+   does not call the provider for this view: it is free metadata captured while
+   serving traffic. Null until the provider sends its first rate-limit headers. */
+function providerLimitParts(limits) {
+  if (!limits) {
+    return null;
+  }
+  const parts = [];
+  const requests = limits.requests || {};
+  const tokens = limits.tokens || {};
+  if (requests.remaining !== null && requests.remaining !== undefined) {
+    parts.push(
+      NUMBER_FORMAT.format(requests.remaining) + ' request(s) left' +
+        (requests.limit ? ' of ' + NUMBER_FORMAT.format(requests.limit) : '')
+    );
+  }
+  if (tokens.remaining !== null && tokens.remaining !== undefined) {
+    parts.push(
+      fmtCompact(tokens.remaining) + ' token(s) left' +
+        (tokens.limit ? ' of ' + fmtCompact(tokens.limit) : '')
+    );
+  }
+  if (limits.retry_after_s !== null && limits.retry_after_s !== undefined) {
+    parts.push('retry after ' + humanizeSeconds(limits.retry_after_s));
+  }
+  const reset = requests.reset_at || tokens.reset_at;
+  if (reset) {
+    parts.push('resets ' + formatDate(reset));
+  }
+  return parts.length ? parts : null;
+}
+
+function showProviderLimitDetails(key) {
+  const limits = key.provider_limits;
+  const rows = [];
+  if (limits) {
+    rows.push({ name: 'Last seen', value: formatDate(limits.updated_at) });
+    for (const [kind, label] of [['requests', 'Requests'], ['tokens', 'Tokens']]) {
+      const value = limits[kind] || {};
+      rows.push({
+        name: label,
+        value:
+          (value.remaining === null || value.remaining === undefined ? '—' : NUMBER_FORMAT.format(value.remaining) + ' left') +
+          (value.limit ? ' of ' + NUMBER_FORMAT.format(value.limit) : '') +
+          (value.reset_at ? ' · resets ' + formatDate(value.reset_at) : ''),
+      });
+    }
+    if (limits.retry_after_s !== null && limits.retry_after_s !== undefined) {
+      rows.push({ name: 'Retry-After', value: humanizeSeconds(limits.retry_after_s) });
+    }
+  }
+  const liveBox = el('div', 'stack');
+  const parts = [
+    el(
+      'p',
+      'note',
+      limits
+        ? 'Captured from the rate-limit headers of this key\u2019s last real request. The provider is the source of truth; the gateway only records what it sends.'
+        : 'This provider has not sent rate-limit headers for this key yet. They appear after the next request it serves; the gateway never asks for them separately on this page.'
+    ),
+    ...(rows.length
+      ? [dataTable(
+          [
+            { label: 'Field', cell: (row) => row.name },
+            { label: 'Value', cell: (row) => row.value },
+          ],
+          rows,
+          ''
+        )]
+      : []),
+    el(
+      'p',
+      'note',
+      'Daily request and token budgets in the columns beside this one are the gateway\u2019s own counters. Provider limits here can differ, and reset on the provider\u2019s schedule.'
+    ),
+  ];
+  /* OpenRouter is the one provider with a "how much have I got left" endpoint.
+     Ask it only when the operator clicks: this page never calls a provider on load. */
+  if (key.provider === 'openrouter') {
+    const ask = button('Ask ' + providerName(key.provider) + ' now', 'ghost', () => {
+      liveBox.replaceChildren(el('p', 'note', 'Asking the provider…'));
+      apiFetch(keyActionPath(key.key_id, '/provider-limits'))
+        .then((info) => {
+          if (info.live) {
+            liveBox.replaceChildren(
+              el('p', 'note', 'Reported now by the provider.'),
+              dataTable(
+                [
+                  { label: 'Field', cell: (row) => row.name },
+                  { label: 'Value', cell: (row) => row.value },
+                ],
+                limitRows(info.live),
+                'The provider returned nothing.'
+              )
+            );
+          } else {
+            liveBox.replaceChildren(
+              el('p', 'note', info.live_error || 'This provider has no endpoint that reports a key\u2019s limits.')
+            );
+          }
+        })
+        .catch((err) => {
+          if (!(err instanceof SignedOut)) {
+            liveBox.replaceChildren(el('p', 'note', err.message));
+          }
+        });
+    });
+    ask.type = 'button';
+    parts.push(ask, liveBox);
+  }
+  openModal({
+    title: 'Provider limits for ' + keyName(key),
+    content: parts,
+    cancelLabel: 'Close',
+  });
+}
+
+function providerLimitCell(key) {
+  const cell = el('td', 'provider-limit-cell');
+  const parts = providerLimitParts(key.provider_limits);
+  if (!parts) {
+    cell.append(el('span', 'note', 'not reported yet'));
+    cell.title = 'Rate-limit headers from the provider appear after this key serves its next request';
+    return cell;
+  }
+  const link = el('button', 'link-button', parts[0]);
+  link.type = 'button';
+  link.title = parts.join(' \u00b7 ');
+  link.addEventListener('click', () => showProviderLimitDetails(key));
+  cell.append(link);
+  if (parts.length > 1) {
+    cell.append(el('span', 'note', parts.slice(1).join(' \u00b7 ')));
+  }
+  return cell;
+}
+
 function drawUtilizationKeys() {
   const keys = health.utilization ? health.utilization.keys : [];
   if (!keys.length) {
@@ -2534,13 +2695,18 @@ function drawUtilizationKeys() {
 
   const head = el('thead');
   const headRow = el('tr');
-  for (const label of ['Key', 'Status', 'Requests this period', 'Tokens this period', 'Renews in']) {
+  for (const label of ['Key', 'Status', 'Provider limits', 'Requests this period', 'Tokens this period', 'Renews in']) {
     const th = el('th', null, label);
     th.scope = 'col';
     if (label === 'Renews in') {
       th.title =
         'When this key\u2019s own request and token budgets start again (default: midnight UTC). ' +
         'It does not predict the provider\u2019s quota; change it in Pool Keys, Edit.';
+    }
+    if (label === 'Provider limits') {
+      th.title =
+        'Rate-limit headroom the provider reported on this key\u2019s last request. ' +
+        'It is captured from response headers; no provider call is made for it.';
     }
     headRow.append(th);
   }
@@ -2574,6 +2740,7 @@ function drawUtilizationKeys() {
     tr.append(
       name,
       status,
+      providerLimitCell(key),
       budgetCell(key.used, key.daily_cap, 'requests'),
       budgetCell(key.tokens_used, key.token_cap, 'tokens'),
       renewCell(key)
@@ -2594,7 +2761,7 @@ function drawUtilizationKeys() {
     pageOf(health.keyPager, keys),
     keyGrouping(health.group, summarize),
     rowFor,
-    5
+    6
   );
 
   health.keyTable.replaceChildren(
@@ -2602,7 +2769,8 @@ function drawUtilizationKeys() {
       'p',
       'note',
       'A period is each key\u2019s own reset window; both counters restart when it renews. Tokens ' +
-        'count only replies where the provider reported them. Change limits in Pool Keys \u2192 Edit.'
+        'count only replies where the provider reported them. Change limits in Pool Keys \u2192 Edit. ' +
+        'Provider limits are what the provider\u2019s rate-limit headers said on the key\u2019s last request; click one for details.'
     ),
     ...withPager(tableOf(head, tbody), pagerBar(health.keyPager, keys.length, 'key', drawUtilizationKeys))
   );
@@ -2610,6 +2778,16 @@ function drawUtilizationKeys() {
 
 /* Models a key cannot serve right now, merged across keys: one card per model, not a table
    row, so long model ids wrap instead of forcing a sideways scroll. */
+const UNAVAILABLE_CLEAR_PATH = '/v1/operator/pool/unavailable-models/clear';
+
+function clearModelPause(model) {
+  return apiFetch(UNAVAILABLE_CLEAR_PATH, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model }),
+  });
+}
+
 function drawUnavailableModels() {
   const keys = health.utilization ? health.utilization.keys : [];
   const byModel = new Map();
@@ -2625,7 +2803,7 @@ function drawUnavailableModels() {
   }
   const entries = [...byModel.values()].sort((a, b) => b.seconds - a.seconds || a.model.localeCompare(b.model));
   if (!entries.length) {
-    health.modelList.replaceChildren(el('p', 'note', 'No models are paused.'));
+    health.modelList.replaceChildren(el('p', 'note', 'No models are paused. A model is paused on a key only when the provider refused it for that key.'));
     return;
   }
   const list = el('div', 'model-cards');
@@ -2637,15 +2815,53 @@ function drawUnavailableModels() {
     meta.append(
       el('span', 'badge badge--' + (entry.reason === 'model_unavailable' ? 'suspended' : 'cooldown'), reason),
       el('span', 'note', backIn(entry.seconds, null)),
-      el('span', 'note', [...entry.providers].join(', ') + ' · ' + plural(entry.keys, 'key'))
+      el('span', 'note', [...entry.providers].map(providerName).join(', ') + ' · ' + plural(entry.keys, 'key'))
     );
+    const clear = button('Clear pause', 'ghost btn-sm', () => {
+      health.panel.run(
+        () => clearModelPause(entry.model),
+        async (result) => {
+          health.panel.report(
+            entry.model + ': cleared on ' + plural(result.cleared, 'key') + '. The next request decides again.',
+            'ok'
+          );
+          await loadHealth();
+        }
+      );
+    });
+    clear.title = 'Lift this model\u2019s pause on every key that serves it; a provider that still refuses it pauses it again';
+    meta.append(clear);
     card.append(meta);
     list.append(card);
   }
-  health.modelList.replaceChildren(
-    el('p', 'note', 'A model is paused on a key when the provider reports it missing, limited or failing. The key keeps serving its other models.'),
-    list
-  );
+  const parts = [
+    el(
+      'p',
+      'note',
+      'A model is paused on a key when the provider reports it missing, limited or failing. The key keeps serving its other models. ' +
+        'A pause clears itself when it expires; Clear is for a wrong or too-long one.'
+    ),
+  ];
+  if (entries.length > 1) {
+    parts.push(
+      button('Clear all pauses', 'ghost', () => {
+        health.panel.run(
+          async () => {
+            for (const entry of entries) {
+              await clearModelPause(entry.model);
+            }
+            return entries.length;
+          },
+          async (count) => {
+            health.panel.report('Cleared ' + plural(count, 'paused model') + '.', 'ok');
+            await loadHealth();
+          }
+        );
+      })
+    );
+  }
+  parts.push(list);
+  health.modelList.replaceChildren(...parts);
 }
 
 const OUTCOME_TONES = {
@@ -2658,10 +2874,20 @@ const OUTCOME_TONES = {
 };
 
 /* A failover event only stores key ids; the utilization view, loaded alongside, knows
-   which key each one is. A key removed since then falls back to a short id. */
-function failoverKeyName(id) {
-  const known = health.utilization ? health.utilization.keys.find((key) => key.key_id === id) : null;
-  return known ? keyName(known) : shortId(id);
+   which key each one is. A key removed since then falls back to a short id. The map is
+   built once per draw: looking each id up in the key list made a long history quadratic. */
+function failoverKeyNames() {
+  const names = new Map();
+  for (const key of health.utilization ? health.utilization.keys : []) {
+    names.set(key.key_id, keyName(key));
+  }
+  return names;
+}
+
+/* One name, from a map already built for this draw. */
+function failoverKeyName(id, names) {
+  const map = names || failoverKeyNames();
+  return map.get(id) || shortId(id);
 }
 
 function drawEvents() {
@@ -2680,9 +2906,12 @@ function drawEvents() {
     return;
   }
 
+  const names = failoverKeyNames();
+  const nameOf = (id) => failoverKeyName(id, names);
+
   const head = el('thead');
   const headRow = el('tr');
-  for (const label of ['Time', 'Outcome', 'Attempts', 'Duration', 'Keys', 'Status', 'Request']) {
+  for (const label of ['Time', 'Outcome', 'Attempts', 'Duration', 'Model', 'Keys', 'Status', 'Request']) {
     const th = el('th', null, label);
     th.scope = 'col';
     headRow.append(th);
@@ -2697,7 +2926,7 @@ function drawEvents() {
     );
 
     const keys = el('td');
-    keys.textContent = failoverKeyName(event.source_key_id) + ' → ' + failoverKeyName(event.target_key_id);
+    keys.textContent = nameOf(event.source_key_id) + ' → ' + nameOf(event.target_key_id);
     keys.title = [event.source_key_id, event.target_key_id].filter(Boolean).join(' → ');
 
     const request = el('td');
@@ -2710,6 +2939,7 @@ function drawEvents() {
       outcome,
       el('td', null, String(event.attempts)),
       el('td', null, NUMBER_FORMAT.format(event.duration_ms) + ' ms'),
+      el('td', null, event.model || '—'),
       keys,
       el('td', null, String(event.status)),
       request
@@ -2717,23 +2947,35 @@ function drawEvents() {
     tbody.append(tr);
   }
 
-  health.eventTable.replaceChildren(
+  const parts = [];
+  if (health.eventsCapped) {
+    parts.push(
+      el(
+        'p',
+        'note',
+        'Showing the newest ' + NUMBER_FORMAT.format(EVENTS_MAX_LOADED) +
+          ' events. Older history is pruned automatically; the loaded list stays bounded so this page keeps its speed.'
+      )
+    );
+  }
+  parts.push(
     ...withPager(
       tableOf(head, tbody),
       pagerBar(health.eventPager, health.events.length, 'event', drawEvents)
     )
   );
+  health.eventTable.replaceChildren(...parts);
 
   // Update load more button state
   if (health.loadMore) {
-    const hasMore = health.nextBefore !== null;
+    const hasMore = health.nextBefore !== null && !health.eventsCapped;
     health.loadMore.hidden = !hasMore;
     health.loadMore.disabled = false;
     
     // Update button text to show how many events loaded
     health.loadMore.textContent = hasMore 
       ? `Load older events (${health.events.length} loaded so far)`
-      : `All events loaded (${health.events.length} total)`;
+      : `All available events loaded (${health.events.length} shown)`;
   }
 }
 
@@ -2772,7 +3014,7 @@ function drawHealth() {
   drawUtilizationKeys();
   drawUnavailableModels();
   drawEvents();
-  health.loadMore.hidden = health.nextBefore === null;
+  health.loadMore.hidden = health.nextBefore === null || health.eventsCapped;
 }
 
 /* The cursor is an ISO timestamp ending in "+00:00"; interpolated raw, the "+"
@@ -2786,20 +3028,26 @@ function eventsPath(before) {
 
 async function loadEventsPage(before) {
   const page = await apiFetch(eventsPath(before));
-  health.events = before ? health.events.concat(page.events) : page.events;
-  health.nextBefore = page.next_before === undefined ? null : page.next_before;
+  const merged = before ? health.events.concat(page.events) : page.events;
+  health.events = merged.slice(0, EVENTS_MAX_LOADED);
+  health.eventsCapped = merged.length > EVENTS_MAX_LOADED;
+  health.nextBefore = health.eventsCapped
+    ? null
+    : page.next_before === undefined
+      ? null
+      : page.next_before;
   health.eventsLoaded = true;
   
   // Update button state after loading
   if (health.loadMore) {
-    const hasMore = health.nextBefore !== null;
+    const hasMore = health.nextBefore !== null && !health.eventsCapped;
     health.loadMore.hidden = !hasMore;
     health.loadMore.disabled = false;
     
     // Update button text to show how many events loaded
     health.loadMore.textContent = hasMore 
       ? `Load older events (${health.events.length} loaded so far)`
-      : `All events loaded (${health.events.length} total)`;
+      : `All available events loaded (${health.events.length} shown)`;
   }
 }
 
@@ -2851,6 +3099,7 @@ function renderHealth(view) {
   health.events = [];
   health.nextBefore = null;
   health.eventsLoaded = false;
+  health.eventsCapped = false;
   health.keyPager = newPager();
   health.eventPager = newPager();
   health.panel = createStatus();

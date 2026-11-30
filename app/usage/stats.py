@@ -43,6 +43,9 @@ _MAX_HOURS = 24 * 14
 
 # Refusals for lack of capacity: the client is told to wait, nothing failed.
 THROTTLED_OUTCOMES = frozenset({"exhausted_429", "rejected_user_cap", "rejected_pool_low_water"})
+# Requests rejected before an account was known (a missing or invalid API key):
+# they count in the totals and recent list, but not as an "active user".
+UNAUTHENTICATED = "unauthenticated"
 # The pool had no key left for the request, whatever status it was given.
 _POOL_EXHAUSTED_OUTCOMES = frozenset({"exhausted_429", "exhausted_503"})
 
@@ -100,7 +103,9 @@ def _fields(
         out[name] = out.get(name, 0) + amount
 
     bucket = _bucket(latency_ms)
-    scopes = ["all|-", f"acct|{account_id}", f"prov|{provider}"]
+    scopes = ["all|-", f"prov|{provider}"]
+    if account_id and account_id != UNAUTHENTICATED:
+        scopes.append(f"acct|{account_id}")
     if served:
         scopes.append(f"model|{provider}|{model}")
     if key_id:

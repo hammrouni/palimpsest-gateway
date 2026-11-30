@@ -134,6 +134,7 @@ def _key_record_body(record: Any) -> dict:
         "token_cap": record.token_cap,
         "label": record.label,
         "base_url": record.base_url,
+        "supermode": record.supermode,
         "state": record.state.value,
         "operator_id": record.operator_id,
         "last_modified_by": record.last_modified_by,
@@ -491,6 +492,85 @@ async def get_utilization(
 ):
     """Every key's state and capacity, plus pool-wide totals."""
     return await _pool_call(utilization_view, redis=redis)
+
+
+@ops_router.get("/unavailable-models")
+async def get_unavailable_models(
+    registry: Annotated[PoolRegistry, Depends(get_pool_registry)],
+    operator: Annotated[dict, Depends(get_current_operator)],
+) -> dict:
+    """Models paused on at least one key, merged across keys.
+
+    ``cleared`` is how many key pauses one call would lift. The reason and the
+    countdown come from the same per-model markers the utilization view reads.
+    """
+    states = await _pool_call(registry.list_states)
+    merged: dict[str, dict] = {}
+    for view in states:
+        for cooling in view.cooling_models:
+            model = cooling["model"]
+            entry = merged.setdefault(
+                model,
+                {
+                    "model": model,
+                    "providers": [],
+                    "keys": 0,
+                    "seconds_remaining": 0.0,
+                    "reason": None,
+                },
+            )
+            entry["keys"] += 1
+            entry["seconds_remaining"] = max(
+                entry["seconds_remaining"], float(cooling.get("seconds_remaining") or 0)
+            )
+            entry["reason"] = entry["reason"] or cooling.get("reason")
+            if view.provider.value not in entry["providers"]:
+                entry["providers"].append(view.provider.value)
+    models = sorted(
+        merged.values(),
+        key=lambda row: (-row["seconds_remaining"], row["model"]),
+    )
+    return {"object": "list", "data": models, "total": len(models)}
+
+
+class ClearUnavailableModel(BaseModel):
+    """The paused model to lift; ``provider`` narrows it to one provider's keys."""
+
+    model: str = Field(min_length=1, max_length=200)
+    provider: Provider | None = None
+
+
+@ops_router.post("/unavailable-models/clear")
+async def clear_unavailable_model(
+    body: ClearUnavailableModel,
+    registry: Annotated[PoolRegistry, Depends(get_pool_registry)],
+    operator: Annotated[dict, Depends(get_current_operator)],
+) -> dict:
+    """Lift a model's pause on every key that serves it, or one provider's keys.
+
+    The next request is the judge: if the provider still refuses the model it is
+    paused again with the cause it gives then. Audited.
+    """
+    model = body.model.strip()
+    if not model:
+        raise _invalid_request(param="model")
+    cleared = await _pool_call(registry.clear_model_pauses, model, body.provider)
+    await audit(
+        registry.redis,
+        operator["id"],
+        "pool_model.clear",
+        None,
+        {
+            "model": model,
+            "provider": body.provider.value if body.provider else None,
+            "keys": len(cleared),
+        },
+    )
+    return {
+        "model": model,
+        "provider": body.provider.value if body.provider else None,
+        "cleared": len(cleared),
+    }
 
 
 @ops_router.get("/failover-events")

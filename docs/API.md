@@ -45,8 +45,10 @@ Send `X-Session-ID` on every request in a conversation. Omit it and the gateway 
 | `/v1/operator/pool/sync-limits` | `POST` | The same check for every OpenRouter key. |
 | `/v1/operator/pool/keys/{key_id}/available-models` | `GET` | Models the key's provider offers. |
 | `/v1/operator/pool/available-models` | `POST` | Models a provider offers, for a key not yet in the pool. |
-| `/v1/operator/pool/utilization` | `GET` | Per-key spend and remaining quota. |
-| `/v1/operator/pool/failover-events` | `GET` | Recent failover history. |
+| `/v1/operator/pool/utilization` | `GET` | Per-key spend, remaining quota, provider-reported rate-limit headroom, and per-model pauses. |
+| `/v1/operator/pool/unavailable-models` | `GET` | Models paused on at least one key, merged across keys, with provider, count and time remaining. |
+| `/v1/operator/pool/unavailable-models/clear` | `POST` | Lift a paused model on every key (`{"model": "..."}`), or one provider's keys (`provider`). Audited. |
+| `/v1/operator/pool/failover-events` | `GET` | Recent failover history, newest first, bounded by `FAILOVER_EVENT_LOG_SIZE` and `FAILOVER_EVENT_RETENTION_HOURS`. |
 | `/operator/v1/keys` | `GET`, `POST` | List or create operator keys. |
 | `/operator/v1/keys/{key_id}` | `DELETE` | Revoke an operator key. The last active one cannot be revoked. |
 | `/operator/v1/accounts` | `GET` | List user accounts. |
@@ -80,4 +82,4 @@ Send `X-Session-ID` on every request in a conversation. Omit it and the gateway 
 | `/operator/v1/system` | `GET` | Process and Redis health and retention. |
 | `/operator/v1/metrics` | `GET` | Prometheus text format; scrape with an operator bearer token. |
 
-`GET /healthz` and `GET /` are unauthenticated.
+`GET /healthz`, `GET /readyz` and `GET /` are unauthenticated.

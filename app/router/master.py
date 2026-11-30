@@ -14,6 +14,7 @@ from __future__ import annotations
 from app.config import get_settings
 from app.pool.models import KeyState, Provider
 from app.pool.registry import PoolRegistry
+from app.router.target import providers_by_model, split_target
 
 
 async def effective_model(registry: PoolRegistry, requested: str) -> str:
@@ -27,10 +28,14 @@ async def effective_model(registry: PoolRegistry, requested: str) -> str:
 
     records = await registry.list()
     serving = registry.serving_models(records)
+    # "groq/<model>" pins a provider: only that provider's master can take it over.
+    pinned, model = split_target(requested, providers_by_model(records, serving))
     for provider in Provider:  # fixed order, so the choice is stable
+        if pinned is not None and provider != pinned:
+            continue
         master = masters.get(provider.value)
         if master and any(
-            r.provider == provider and r.state != KeyState.SUSPENDED and requested in serving[r.id]
+            r.provider == provider and r.state != KeyState.SUSPENDED and model in serving[r.id]
             for r in records
         ):
             return master

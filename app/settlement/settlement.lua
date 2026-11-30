@@ -42,6 +42,10 @@ if delta > 0 then
   end
 
   if cap < 0 or used < cap then      -- never exceed daily_cap
+    if cap >= 0 then
+      local room = math.floor(cap) - used
+      if delta > room then delta = room end
+    end
     used = used + delta
     local ttl = math.max(1, math.floor(next_reset - now) + 60)  -- + small grace
     redis.call('SET', KEYS[1], used, 'EX', ttl)

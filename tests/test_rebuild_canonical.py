@@ -16,7 +16,7 @@ from app.context.rebuild import (
     first_attempt_messages,
     rebuild,
 )
-from app.session.store import MAX_HISTORY_EXCHANGES, SessionStore
+from app.session.store import SessionStore
 
 ACCOUNT_A = "acct-a"
 ACCOUNT_B = "acct-b"
@@ -303,8 +303,8 @@ async def test_empty_messages_does_not_raise(store):
 
 
 @pytest.mark.asyncio
-async def test_read_recent_uses_max_history_exchanges(store, monkeypatch):
-    """rebuild() reads with count=MAX_HISTORY_EXCHANGES, not the default 10."""
+async def test_read_recent_uses_verbatim_turns(store, monkeypatch):
+    """rebuild() reads only the turns it replays, not the whole history."""
     await store.create_or_claim(ACCOUNT_A, SESSION_ID)
     await _seed_exchanges(store, ACCOUNT_A, SESSION_ID, count=6)
     session = await _session_ref(store, ACCOUNT_A, SESSION_ID)
@@ -321,7 +321,7 @@ async def test_read_recent_uses_max_history_exchanges(store, monkeypatch):
 
     await rebuild(_current_prompt(), session, attempt_index=1)
 
-    assert call_args == [MAX_HISTORY_EXCHANGES]
+    assert call_args == [get_settings().verbatim_turns_n]
 
 
 @pytest.mark.asyncio

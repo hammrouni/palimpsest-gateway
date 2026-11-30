@@ -145,6 +145,32 @@ def test_403_model_scoped_is_cooldown_not_suspended(message):
     assert result.client_code == "model_not_allowed"
 
 
+@pytest.mark.parametrize("message", [
+    "Key limit exceeded (daily limit). Manage it using https://openrouter.ai/settings/keys",
+    "Key limit exceeded (total limit)",
+])
+def test_403_key_spend_cap_pauses_the_key_not_suspends(message):
+    """OpenRouter's per-key spend cap is a 403, but the credential is valid."""
+    result = classify(_error(403, message))
+    assert result.state == "exhausted"
+    assert result.client_status == 429
+
+
+def test_403_moderation_is_fatal_not_suspended():
+    """A flagged prompt fails on every key: 400 to the client, no pause."""
+    result = classify(_error(403, "Your chosen model requires moderation and your input was flagged"))
+    assert result.state == "fatal"
+    assert result.client_status == 400
+    assert result.client_code == "invalid_request"
+
+
+def test_403_region_is_model_scoped_not_suspended():
+    """A model not offered in this region is a model problem, not a key problem."""
+    result = classify(_error(403, "Service not available in your region"))
+    assert result.state == "model_scoped"
+    assert pause_reason(_error(403, "Service not available in your region")) == "model_unavailable"
+
+
 # -- purity + no I/O -------------------------------------------------------------
 
 
