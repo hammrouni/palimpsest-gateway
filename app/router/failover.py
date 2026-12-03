@@ -162,6 +162,10 @@ async def _close_quietly(iterator: object) -> None:
         pass
 
 
+class _FirstChunkTimeout(Exception):
+    """A stream accepted by the provider sent nothing within the first-chunk wait."""
+
+
 async def _prime_stream(result: AttemptResult, provider: Provider) -> AttemptResult:
     """Read a stream up to its first content before anything is sent to the client.
 
@@ -174,7 +178,24 @@ async def _prime_stream(result: AttemptResult, provider: Provider) -> AttemptRes
     """
     iterator = result.response.__aiter__()
     primed_chunks: list = []
+    first_wait = get_settings().stream_first_chunk_timeout
     try:
+        if first_wait > 0:
+            try:
+                first = await asyncio.wait_for(iterator.__anext__(), timeout=first_wait)
+            except StopAsyncIteration:
+                first = None
+            except TimeoutError as exc:
+                raise _FirstChunkTimeout(
+                    f"no stream data within {first_wait:g}s (timed out)"
+                ) from exc
+            if first is not None:
+                primed_chunks.append(first)
+                delta = getattr(first.choices[0], "delta", None) if first.choices else None
+                if getattr(delta, "content", None) or getattr(delta, "tool_calls", None):
+                    return AttemptResult(
+                        ok=True, response=_chain(primed_chunks, iterator), headers=result.headers
+                    )
         async for chunk in iterator:
             primed_chunks.append(chunk)
             delta = getattr(chunk.choices[0], "delta", None) if chunk.choices else None

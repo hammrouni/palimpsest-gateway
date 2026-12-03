@@ -7,6 +7,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
+from app.config import get_settings
 from app.core.crypto import hash_key, prefix_of
 from app.core.ids import new_id
 
@@ -28,6 +29,8 @@ return 0
 # largest share of a request's Redis latency. The Python side re-applies the id
 # validation and status checks, so the outcome is the same as the four reads.
 # (Keys are derived inside the script; the gateway runs against one Redis node.)
+_AUTH_CACHE_MAX = 10_000
+
 _AUTH_LUA = """
 local key_id = redis.call('GET', KEYS[1])
 if not key_id then
@@ -87,6 +90,8 @@ class RedisStore:
         self.redis = redis
         self._last_used_written: dict[str, float] = {}
         self._auth_script = None
+        # key_hash -> (expires at, account); see ``auth_cache_seconds``.
+        self._auth_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def _decode_dict(self, data: dict[Any, Any]) -> dict[str, Any]:
         """Decode Redis response (handles bytes from fakeredis).
@@ -237,6 +242,7 @@ class RedisStore:
         await self.redis.delete(keys_set)
         await self.redis.delete(f"pgw:user:account:{account_id}")
         await self.redis.srem("pgw:user:accounts", account_id)
+        self.forget_auth()
         return True
 
     async def set_account_status(self, account_id: str, status: str) -> dict[str, Any] | None:
@@ -258,6 +264,7 @@ class RedisStore:
         if account is None:
             return None
         await self.redis.hset(f"pgw:user:account:{account_id}", "status", status)
+        self.forget_auth()
         return {**account, "status": status}
 
     async def account_by_key_hash(self, key_hash: str) -> dict[str, Any] | None:
@@ -277,6 +284,23 @@ class RedisStore:
             Account dict (with the resolved ``key_id`` included) or None if
             key invalid/revoked
         """
+        ttl = get_settings().auth_cache_seconds
+        if ttl > 0:
+            cached = self._auth_cache.get(key_hash)
+            if cached is not None and cached[0] > time.monotonic():
+                return dict(cached[1])
+        account = await self._account_by_key_hash(key_hash)
+        if ttl > 0 and account is not None:
+            if len(self._auth_cache) >= _AUTH_CACHE_MAX:
+                self._auth_cache.clear()  # bounded: forgetting only costs a lookup
+            self._auth_cache[key_hash] = (time.monotonic() + ttl, dict(account))
+        return account
+
+    def forget_auth(self) -> None:
+        """Drop every cached API-key lookup (after a revoke or account change)."""
+        self._auth_cache.clear()
+
+    async def _account_by_key_hash(self, key_hash: str) -> dict[str, Any] | None:
         if self._auth_script is None:
             self._auth_script = self.redis.register_script(_AUTH_LUA)
         reply = await self._auth_script(keys=[f"pgw:user:api_key:by_hash:{key_hash}"])
@@ -435,6 +459,7 @@ class RedisStore:
         key_hash = key_record.get("key_hash")
         if key_hash:
             await self.redis.delete(f"pgw:user:api_key:by_hash:{key_hash}")
+        self.forget_auth()
 
         return True
 

@@ -266,13 +266,15 @@ class PoolRegistry:
         pipe = self.redis.pipeline(transaction=False)
         pipe.hgetall(_record_key(key_id))
         pipe.hgetall(_state_key(key_id))
-        raw_record, raw_marker = await pipe.execute()
+        pipe.hgetall(_streak_key(key_id))
+        raw_record, raw_marker, raw_streak = await pipe.execute()
         decoded = _decode_dict(raw_record)
         if not decoded:
             return None
         try:
             state = self._resolve_state(decoded, _decode_dict(raw_marker))
-            return self._to_key_record(decoded, state)
+            streak = {m: _int_field(n, 0) for m, n in _decode_dict(raw_streak).items()}
+            return self._to_key_record(decoded, state, streak)
         except (KeyError, ValueError):
             return None  # corrupt or partial record
 

@@ -295,6 +295,7 @@ function smRankingTool() {
   tools.checked = supermodePage.needs.tools;
   const run = button('Show ranking', 'primary', () => {
     supermodePage.needs = { tokens: tokens.value, vision: vision.checked, tools: tools.checked };
+    supermodePage.editing = false; /* applied: the auto-refresh may redraw again */
     loadSupermodeRanking();
   });
   run.type = 'button';
@@ -384,7 +385,19 @@ function drawSupermode(data) {
     panelSection('Recent supermode requests', smRecent(data.recent))
   );
   supermodePage.body.replaceChildren(...nodes);
+  supermodePage.editing = false;
   loadSupermodeRanking();
+}
+
+/* The auto-refresh redraws the whole page, ranking tool included: hold it while
+   the operator is typing a request size or a start score there. */
+function refreshSupermodeQuietly() {
+  const active = document.activeElement;
+  const typing = active && supermodePage.body.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName);
+  if (supermodePage.editing || typing) {
+    return Promise.resolve();
+  }
+  return loadSupermode({ quiet: true });
 }
 
 async function loadSupermode({ quiet = false } = {}) {
@@ -412,6 +425,15 @@ function renderSupermode(view) {
     actions: [refreshButton(() => loadSupermode())],
     tools: [rangeSelect(supermodePage, () => loadSupermode())],
     content: [supermodePage.body],
+  });
+  supermodePage.editing = false;
+  supermodePage.body.addEventListener('input', () => {
+    supermodePage.editing = true;
+  });
+  registerPage({
+    refresh: refreshSupermodeQuietly,
+    intervalMs: AUTO_REFRESH_MS * 2,
+    changes: ['supermode', 'pool_key', 'pool_model', 'config'],
   });
   loadSupermode();
 }

@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     provider_timeout: float = Field(default=60.0, gt=0)  # the failover loop stops at 2 x this
     provider_connect_timeout: float = Field(default=10.0, gt=0)  # connect timeout
     provider_read_timeout: float = Field(default=60.0, gt=0)  # first-byte / read timeout
+    # Streams only: a provider that sends nothing at all for this long after
+    # accepting the stream is given up on and the request fails over to the next
+    # key. Measured to the first chunk of any kind, so a model that thinks before
+    # writing is not cut off once it has started. 0 = only the read timeout.
+    stream_first_chunk_timeout: float = Field(default=30.0, ge=0)
 
     # How often each instance re-reads operator overrides from Redis. 0 disables.
     config_refresh_seconds: float = Field(default=5.0, ge=0)
@@ -201,6 +206,11 @@ class Settings(BaseSettings):
     supermode_fallback_models: int = Field(default=2, ge=0, le=10)
 
     # Hot-path reliability.
+    # Remember a successful API-key lookup in process for this many seconds, to
+    # save one Redis round trip per request. Off by default: with it on, a
+    # revoked key or disabled account keeps working on *other* gateway
+    # instances for up to this long (the instance that revoked it forgets at once).
+    auth_cache_seconds: float = Field(default=0.0, ge=0, le=60)
     # Redis connection pool: at most ``redis_max_connections`` sockets; a request
     # that finds them all busy waits up to ``redis_pool_timeout`` seconds for one
     # instead of failing at once. Socket timeouts bound a stalled Redis.

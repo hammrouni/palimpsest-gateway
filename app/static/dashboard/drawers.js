@@ -519,18 +519,15 @@ function keyStatusTab(data) {
           cell: (row) => {
             const clear = button('Clear', 'ghost btn-sm', () =>
               status.run(
-                () => clearModelPause(row.model, record.provider),
-                async (result) => {
-                  status.report(
-                    row.model + ': pause lifted on ' + plural(result.cleared, 'key') + ' of ' + providerName(record.provider) + '. The next request decides again.',
-                    'ok'
-                  );
+                () => clearModelPause(row.model, null, record.id),
+                async () => {
+                  status.report(row.model + ': pause lifted on this key. The next request decides again.', 'ok');
                   await reloadKeys();
                   await refreshDrawer();
                 }
               )
             );
-            clear.title = 'Lift this model’s pause on every ' + providerName(record.provider) + ' key that serves it';
+            clear.title = 'Lift this model’s pause on this key only';
             return clear;
           },
         },

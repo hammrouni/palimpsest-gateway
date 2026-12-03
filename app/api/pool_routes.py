@@ -538,10 +538,14 @@ async def get_unavailable_models(
 
 
 class ClearUnavailableModel(BaseModel):
-    """The paused model to lift; ``provider`` narrows it to one provider's keys."""
+    """The paused model to lift; ``provider`` or ``key_id`` narrows where.
+
+    ``key_id`` lifts it on that one key only (the key drawer's Clear).
+    """
 
     model: str = Field(min_length=1, max_length=200)
     provider: Provider | None = None
+    key_id: str | None = Field(default=None, max_length=64)
 
 
 @ops_router.post("/unavailable-models/clear")
@@ -558,7 +562,13 @@ async def clear_unavailable_model(
     model = body.model.strip()
     if not model:
         raise _invalid_request(param="model")
-    cleared = await _pool_call(registry.clear_model_pauses, model, body.provider)
+    if body.key_id:
+        if await _pool_call(registry.get, body.key_id) is None:
+            raise _key_not_found()
+        lifted = await _pool_call(registry.clear_model_pause, body.key_id, model)
+        cleared = [body.key_id] if lifted else []
+    else:
+        cleared = await _pool_call(registry.clear_model_pauses, model, body.provider)
     await audit(
         registry.redis,
         operator["id"],
@@ -567,6 +577,7 @@ async def clear_unavailable_model(
         {
             "model": model,
             "provider": body.provider.value if body.provider else None,
+            "key_id": body.key_id,
             "keys": len(cleared),
         },
     )

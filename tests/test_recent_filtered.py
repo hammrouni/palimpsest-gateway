@@ -39,7 +39,8 @@ async def test_recent_filtered_by_outcome_and_provider(fake_redis: FakeRedis):
     assert result["total"] == 1
     entry = result["entries"][0]
     assert entry["request_id"] == "r2"
-    assert "key_id" not in entry
+    # Only the serving key is named (an id, for the operator views); failed tries never are.
+    assert entry.get("key_id") is None
     assert entry["failures"] == [{"status_code": 429, "classification": "exhausted"}]
 
 
@@ -74,4 +75,4 @@ async def test_endpoint(async_client: AsyncClient, fake_redis: FakeRedis):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["total"] == 2
-    assert all("key_id" not in e for e in body["entries"])
+    assert all("key_id" not in f for e in body["entries"] for f in e["failures"])

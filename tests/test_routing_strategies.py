@@ -237,6 +237,7 @@ async def test_repeated_failures_pause_longer_and_success_resets(registry, setti
 
     (record,) = [r for r in await registry.list() if r.id == bad]
     assert record.failure_streak == {MODEL: 3}
+    assert (await registry.get(bad)).failure_streak == {MODEL: 3}
 
     # The key works again: its streak is forgotten.
     _script(monkeypatch, lambda key_id, model: _ok())

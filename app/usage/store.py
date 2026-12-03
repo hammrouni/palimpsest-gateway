@@ -169,6 +169,9 @@ class UsageStore:
             "session_id": session_id,
             "model": model,
             "provider": provider or None,
+            # The pool key that served it (an id, never key material), so the
+            # operator views can link the request to its key.
+            "key_id": key_id or None,
             "status_code": status_code,
             "outcome": outcome,
             "latency_ms": latency_ms,

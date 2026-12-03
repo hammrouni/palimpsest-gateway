@@ -35,7 +35,7 @@ const STRATEGY_LABELS = {
 const STRATEGY_HINTS = {
   priority: 'Lowest priority number first, then the key with the most cap left.',
   round_robin: 'Rotate evenly across the keys.',
-  least_used: 'The key with the fewest requests in its current window.',
+  least_used: 'The key with the fewest requests in the last minute.',
   weighted: 'Random, in proportion to each key’s weight.',
 };
 
@@ -69,7 +69,7 @@ const CONFIG_FIELDS = [
     hint: 'A request for any model a provider serves goes to the master chosen for that provider. Providers left unset keep the requested model.' },
   { name: 'routing_strategy', label: 'Routing strategy', type: 'choice', options: ['priority', 'round_robin', 'least_used', 'weighted'],
     heading: 'Key routing',
-    hint: 'How the keys that serve one model share its traffic. Priority: lowest priority number first, then most cap left. Round robin: rotate evenly. Least used: fewest requests in the current window. Weighted: random, in proportion to weight.' },
+    hint: 'How the keys that serve one model share its traffic. Every strategy uses the keys with the lowest priority number first; inside that level, Priority: most cap left first. Round robin: rotate evenly. Least used: fewest requests in the last minute. Weighted: random, in proportion to weight.' },
   { name: 'model_routing_strategies', label: 'Strategy per model', type: 'strategy-map',
     hint: 'Overrides the routing strategy for the models listed here. Models not listed use the strategy above.' },
   { name: 'failure_backoff_max_seconds', label: 'Longest failure backoff (s)', type: 'number', min: 1, max: 86400, step: 1,
@@ -3381,12 +3381,19 @@ function providerLimitCell(key) {
    row, so long model ids wrap instead of forcing a sideways scroll. */
 const UNAVAILABLE_CLEAR_PATH = '/v1/operator/pool/unavailable-models/clear';
 
-/* `provider` narrows the clear to that provider's keys. */
-function clearModelPause(model, provider) {
+/* `provider` narrows the clear to that provider's keys; `keyId` to one key. */
+function clearModelPause(model, provider, keyId) {
+  const body = { model };
+  if (provider) {
+    body.provider = provider;
+  }
+  if (keyId) {
+    body.key_id = keyId;
+  }
   return apiFetch(UNAVAILABLE_CLEAR_PATH, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(provider ? { model, provider } : { model }),
+    body: JSON.stringify(body),
   });
 }
 
@@ -3854,9 +3861,31 @@ function clientModelString(text, title) {
   return box;
 }
 
+/* Key names for pages that link keys without showing the Keys page; a failure
+   only means ids are shown instead of names. */
+async function ensureKeyNames() {
+  if (poolKeys.records.length) {
+    return;
+  }
+  try {
+    const list = await apiFetch(POOL_KEYS_PATH);
+    if (Array.isArray(list) && !poolKeys.records.length) {
+      poolKeys.records = list;
+    }
+  } catch (err) {
+    if (err instanceof SignedOut) {
+      throw err;
+    }
+  }
+}
+
 function keyLabelById(id) {
   const record = poolKeys.records.find((entry) => entry.id === id);
-  return record ? keyName(record) : shortId(id) + ' (removed)';
+  if (record) {
+    return keyName(record);
+  }
+  /* The key list may not be loaded on this page: only call a key removed when it is. */
+  return poolKeys.records.length ? shortId(id) + ' (removed)' : shortId(id);
 }
 
 function drawGroups() {
@@ -5041,6 +5070,7 @@ function drawRequests(fullList = requests.list) {
         { label: 'User', cell: (row) => userLink(row.account_id, accountLabel(row.account_id)) },
         { label: 'Session', cell: (row) => (row.session_id ? idCell(shortId(row.session_id), row.session_id) : null) },
         { label: 'Provider', cell: (row) => (row.provider ? providerName(row.provider) : null) },
+        { label: 'Key', cell: (row) => (row.key_id ? keyLink(row.key_id, keyLabelById(row.key_id)) : null) },
         { label: 'Model', cell: (row) => row.model },
         { label: 'Outcome', cell: (row) => outcomeBadge(row.outcome) },
         { label: 'Status', cell: (row) => String(row.status_code) },
@@ -5071,7 +5101,9 @@ async function loadRequests({ quiet = false } = {}) {
       '?limit=' +
       encodeURIComponent(requests.limit) +
       (requests.accountId ? '&account_id=' + encodeURIComponent(requests.accountId) : '');
-    const [body] = await requestsLoad(() => Promise.all([apiFetch(REQUESTS_PATH + query), loadAccountNames()]));
+    const [body] = await requestsLoad(() =>
+      Promise.all([apiFetch(REQUESTS_PATH + query), loadAccountNames(), ensureKeyNames()])
+    );
     requests.panel.report(
       body.data.length + ' request(s). Metadata only; the list is capped and older entries drop off.',
       'ok'

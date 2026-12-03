@@ -163,6 +163,7 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | :--- | :--- | :--- |
 | `PALIMPSEST_REDIS_URL` | `redis://localhost:6379/0` | Store location. Compose sets this to `redis://redis:6379/0`. |
 | `PALIMPSEST_REDIS_MAX_CONNECTIONS` | `200` | Most Redis connections one instance opens. When all are busy a request waits for one (see below) instead of failing. |
+| `PALIMPSEST_AUTH_CACHE_SECONDS` | `0` | Remember a successful API-key lookup in process for this many seconds (at most 60), saving one Redis round trip per request. Off by default: with it on, a revoked key or disabled account keeps working on *other* gateway instances for up to this long; the instance that made the change forgets at once. |
 | `PALIMPSEST_REDIS_POOL_TIMEOUT` | `2.0` | Seconds a request waits for a free Redis connection before the call fails (and the request answers `503`). |
 | `PALIMPSEST_REDIS_SOCKET_TIMEOUT` | `5.0` | Seconds one Redis command may take before it fails, so a stalled Redis cannot hang a request or hold its session lock. |
 | `PALIMPSEST_REDIS_SOCKET_CONNECT_TIMEOUT` | `2.0` | Seconds to open a Redis connection. |
@@ -190,6 +191,7 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | `PALIMPSEST_SESSION_LOCK_WAIT_MS` | `120000` | Total wait budget for a session turn lock before rejecting. |
 | `PALIMPSEST_SESSION_LOCK_POLL_MS` | `50` | First wait between lock attempts; each later wait doubles, up to 1 s (jittered). A client that disconnects while waiting leaves the queue at once (logged `499 client_closed`, not charged). |
 | `PALIMPSEST_STREAM_MAX_SECONDS` | `600` | A streamed reply still running this many seconds after the request arrived is cut: one SSE error event `stream_deadline_exceeded`, no `[DONE]`, recorded as `stream_interrupted`. The provider call is metered and the session lock released. |
+| `PALIMPSEST_STREAM_FIRST_CHUNK_TIMEOUT` | `30` | Streams only: a provider that accepted the stream but sends nothing at all for this many seconds is given up on, and the request fails over to the next key. Counted to the first chunk of any kind, so a model that thinks before writing is not cut once it has started. `0` leaves only the read timeout. |
 | `PALIMPSEST_VERBATIM_TURNS_N` | `4` | Recent turns kept verbatim in the failover context. Minimum 1. |
 | `PALIMPSEST_REQUEST_LOG_PROMPTS` | `false` | Log the current turn's prompts. Stored history is never logged. |
 
