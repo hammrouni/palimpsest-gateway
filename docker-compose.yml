@@ -33,6 +33,8 @@ services:
       PALIMPSEST_PROVIDER_API_KEY: "${PALIMPSEST_PROVIDER_API_KEY:-}"
       PALIMPSEST_PROVIDER_NAME: "${PALIMPSEST_PROVIDER_NAME:-openai}"
       PALIMPSEST_ALLOW_SIGNUP: "${PALIMPSEST_ALLOW_SIGNUP:-true}"
+      # Let operators copy or export provider keys from the dashboard. Off by default.
+      PALIMPSEST_ALLOW_KEY_REVEAL: "${PALIMPSEST_ALLOW_KEY_REVEAL:-false}"
       PALIMPSEST_AUTO_CREATE_SESSIONS: "${PALIMPSEST_AUTO_CREATE_SESSIONS:-false}"
       # Trust X-Forwarded-* only from your reverse proxy's address.
       FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"

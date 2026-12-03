@@ -44,7 +44,7 @@ Palimpsest Gateway is one self-hosted endpoint that speaks the OpenAI API. Point
 
 | | |
 | :--- | :--- |
-| **Your apps never see a provider key** | Apps get one URL and their own gateway key. Provider keys stay inside, encrypted at rest, and are never shown again. |
+| **Your apps never see a provider key** | Apps get one URL and their own gateway key. Provider keys stay inside, encrypted at rest, and are never shown again, unless you turn on copying for yourself (`PALIMPSEST_ALLOW_KEY_REVEAL`, audited). |
 | **A dead key does not mean a failed request** | Rate limit, empty quota, outage or a refused key: the request moves to the next suitable key inside the same API call. |
 | **Conversations survive the switch** | The gateway remembers each session, so the next provider gets the context and the user notices nothing. |
 | **You see everything** | Live traffic, key health, per-user usage, latency, cost against your own prices, alerts and an audit trail. |

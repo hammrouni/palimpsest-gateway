@@ -47,6 +47,8 @@ A streamed reply has a total time limit (`PALIMPSEST_STREAM_MAX_SECONDS`, defaul
 | `/v1/operator/pool/keys/{key_id}/provider-limits` | `GET` | The provider's rate-limit view of a key. |
 | `/v1/operator/pool/keys/{key_id}/sync-limits` | `POST` | Check one OpenRouter key against OpenRouter and correct its local cap and used count. `?apply=false` only reports. |
 | `/v1/operator/pool/sync-limits` | `POST` | The same check for every OpenRouter key. |
+| `/v1/operator/pool/keys/{key_id}/reveal` | `POST` | The decrypted provider key (`{"key_id", "key"}`). Only with `PALIMPSEST_ALLOW_KEY_REVEAL=true`, otherwise `409 key_reveal_disabled`. Audited, `no-store`. |
+| `/v1/operator/pool/export-keys` | `POST` | Every provider key, decrypted, with its settings, as a JSON download. Same switch, audit and caching rules as `reveal`. |
 | `/v1/operator/pool/groups` | `GET` | List key groups: `name`, the client `model` (`group:<name>`), `strategy`, `members` (`key_id`, `model`, `missing`). |
 | `/v1/operator/pool/groups/{name}` | `GET`, `PUT`, `DELETE` | Inspect, create/replace (`{"description", "strategy", "members": [{"key_id", "model"}]}`) or delete a key group. |
 | `/v1/operator/pool/keys/{key_id}/available-models` | `GET` | Models the key's provider offers. |

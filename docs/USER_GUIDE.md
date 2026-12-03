@@ -469,6 +469,22 @@ The diagram and the **Steps** tab come from `GET /operator/v1/live`, polled once
 
 Only metadata appears: account, key, provider and model names, status codes, token counts and timings. Never prompts, replies or keys, whatever `request_log_prompts` says.
 
+### Copying or exporting your keys
+
+By default a provider key is never shown again after it is added. If you need your keys back (moving to another gateway, a lost copy), turn copying on in the gateway's environment and restart it:
+
+```bash
+# .env
+PALIMPSEST_ALLOW_KEY_REVEAL=true
+```
+
+It is an environment setting on purpose, not a dashboard one: someone holding only an operator key cannot switch it on. Then:
+
+- **Copy one key:** open the key (Keys → click it) and press **Copy key**. The key goes straight to your clipboard and is never drawn on the page. The browser clipboard needs `https` or `localhost`; elsewhere the dashboard falls back to the browser's copy command.
+- **Export every key:** **Export keys** on the Keys page downloads `palimpsest-keys-<time>.json` with each key in plain text and its settings (provider, label, models, base URL, caps, priority, weight). Each entry has the fields `POST /v1/operator/pool/keys` takes, so the file can be replayed into another gateway. A key the current master key cannot decrypt is listed with `key: null` and an `error`.
+
+Every copy is audited as `pool_key.reveal` and every export as `pool_key.export` (with the number of keys); the key itself is never written to a log or the audit trail, and the responses are marked `no-store`. With the setting off, both answer `409 key_reveal_disabled`. The export file holds working credentials: keep it safe and delete it when done.
+
 ### Testing a key
 
 After adding a key, check that it answers: **Test** on its row on the Keys page (or the API) sends one tiny real request through it, using the same endpoint and model mapping as live traffic, and reports the result.

@@ -682,6 +682,78 @@ els.modal.addEventListener('close', () => els.modal.replaceChildren());
 
 /* An in-page replacement for window.confirm: resolves true only on the explicit
    confirm button, false on Cancel, the close button or Escape. */
+/* -- copying provider keys back out (PALIMPSEST_ALLOW_KEY_REVEAL) ------------- */
+
+const EXPORT_KEYS_PATH = '/v1/operator/pool/export-keys';
+
+function exportKeysButton() {
+  const exportButton = button('Export keys', 'ghost', () => exportProviderKeys(poolKeys.panel));
+  exportButton.title = 'Download every provider key and its settings (needs PALIMPSEST_ALLOW_KEY_REVEAL=true)';
+  return exportButton;
+}
+
+function revealKeyPath(id) {
+  return POOL_KEYS_PATH + '/' + encodeURIComponent(id) + '/reveal';
+}
+
+/* The key goes straight to the clipboard and is never drawn on the page. The
+   Clipboard API needs a secure origin (https or localhost); elsewhere an
+   off-screen text box and the copy command do it. */
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const box = el('textarea');
+  box.value = text;
+  box.setAttribute('readonly', '');
+  box.style.position = 'fixed';
+  box.style.left = '-9999px';
+  document.body.append(box);
+  box.select();
+  const copied = document.execCommand('copy');
+  box.remove();
+  if (!copied) {
+    throw new Error('The browser refused to copy. Try again from https or localhost.');
+  }
+}
+
+function copyProviderKey(record, status) {
+  status.run(
+    async () => {
+      const body = await apiFetch(revealKeyPath(record.id), { method: 'POST' });
+      await copyText(body.key);
+    },
+    () => status.report('Key of ' + keyName(record) + ' copied to the clipboard. The copy is in the audit log.', 'ok')
+  );
+}
+
+async function exportProviderKeys(status) {
+  const go = await confirmAction({
+    title: 'Export every provider key?',
+    message:
+      'This downloads a file with all your provider keys in plain text, plus their settings. Anyone with the file can use the keys. Keep it somewhere safe and delete it when you are done. The export is recorded in the audit log.',
+    confirmLabel: 'Download keys',
+  });
+  if (!go) {
+    return;
+  }
+  status.run(
+    async () => {
+      const blob = await apiFetch(EXPORT_KEYS_PATH, { method: 'POST', blob: true });
+      const url = URL.createObjectURL(blob);
+      const link = el('a');
+      link.href = url;
+      link.download = 'palimpsest-keys-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    },
+    () => status.report('Keys exported. The file holds them in plain text: keep it safe.', 'ok')
+  );
+}
+
 function confirmAction({ title, message, confirmLabel }) {
   return new Promise((resolve) => {
     let settled = false;
@@ -3801,7 +3873,11 @@ function renderKeys(view) {
     title: 'Keys',
     description: 'Every provider key with its settings, live state and usage. Click a key for everything about it: status, settings, errors and performance.',
     status: poolKeys.panel,
-    actions: [button('+ Add key', 'primary', openAddKey), refreshButton(() => loadKeysPage())],
+    actions: [
+      button('+ Add key', 'primary', openAddKey),
+      exportKeysButton(),
+      refreshButton(() => loadKeysPage()),
+    ],
     content: [
       health.options,
       health.summary,

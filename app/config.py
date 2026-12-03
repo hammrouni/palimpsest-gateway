@@ -86,6 +86,12 @@ class Settings(BaseSettings):
     # needs an operator key.
     allow_signup: bool = True
 
+    # Let operators copy a provider key back out (one, or export them all).
+    # Off by default: keys are otherwise never returned after they are added.
+    # Environment only, never runtime-tunable, so an operator key alone cannot
+    # switch it on. Every copy and export is audited.
+    allow_key_reveal: bool = False
+
     # Maximum length of a client-supplied X-Session-ID.
     max_session_id_length: int = Field(default=128, ge=1, le=512)
 

@@ -459,8 +459,10 @@ function paintKeyHead(data) {
   test.title = 'Send one tiny request through this key to check it answers';
   const limits = button('Provider limits', 'ghost btn-sm', () => showProviderLimits(record));
   limits.title = 'Ask the provider what it reports for this key (read-only)';
+  const copy = button('Copy key', 'ghost btn-sm', () => copyProviderKey(record, status));
+  copy.title = 'Copy this provider key to the clipboard (needs PALIMPSEST_ALLOW_KEY_REVEAL=true; audited)';
   const remove = button('Remove', 'ghost btn-sm danger', () => removeKey(record, status));
-  const actions = [toggle, test, limits, remove];
+  const actions = [toggle, test, limits, copy, remove];
   if (currentPage.id !== 'keys') {
     const page = el('a', 'ghost btn-sm drawer-page-link', 'Open in Keys');
     page.href = '#/keys/' + encodeURIComponent(record.id);

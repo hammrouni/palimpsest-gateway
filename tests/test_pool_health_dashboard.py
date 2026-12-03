@@ -84,6 +84,8 @@ _API_PATHS = {
     "/v1/operator/pool/sync-limits",
     "/v1/operator/pool/groups",
     "/v1/operator/pool/groups/{name}",
+    "/v1/operator/pool/keys/{key_id}/reveal",
+    "/v1/operator/pool/export-keys",
     "/v1/operator/pool/utilization",
 }
 
