@@ -122,7 +122,7 @@ class Settings(BaseSettings):
     model_routing_strategies: dict[str, str] = Field(default_factory=dict)
     # A key/model that keeps failing pauses for cooldown_seconds x 2^(failures-1),
     # up to this many seconds, and the count resets on its first success.
-    failure_backoff_max_seconds: int = Field(default=3600, ge=1, le=86400)
+    failure_backoff_max_seconds: int = Field(default=300, ge=1, le=86400)
     # Keys the gateway suspended after a 401/403 are re-tested in the background
     # every interval and resumed when the provider accepts them again.
     auto_resume_suspended: bool = True

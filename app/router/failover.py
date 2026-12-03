@@ -86,6 +86,7 @@ def backoff_seconds(base: int | None, streak: int) -> int:
 
     The first failure keeps the provider's hint (or ``cooldown_seconds``); each
     further one doubles the default pause, up to ``failure_backoff_max_seconds``.
+    (A 5xx that carries a retry hint skips this and always uses the hint.)
     A key that keeps failing is then tried less and less often instead of being
     first in line again after every cooldown.
     """
@@ -671,9 +672,15 @@ async def execute_with_failover(
                 # routable. The provider's own retry hint wins over the default
                 # for a first failure; repeated failures back off further.
                 streak = await registry.bump_failure_streak(candidate.key_id, attempt_model)
-                pause_seconds = backoff_seconds(
-                    retry_after_seconds(result.error.message, result.headers), streak
-                )
+                hint = retry_after_seconds(result.error.message, result.headers)
+                status = result.error.status_code
+                if hint is not None and status is not None and 500 <= status <= 599:
+                    # A 5xx that says when to come back is the provider being
+                    # busy, not this key being broken: keep to its hint every
+                    # time instead of parking the key for longer and longer.
+                    pause_seconds = hint
+                else:
+                    pause_seconds = backoff_seconds(hint, streak)
                 await registry.mark_cooldown(
                     candidate.key_id, model=attempt_model, seconds=pause_seconds, reason=reason
                 )

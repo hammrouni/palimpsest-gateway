@@ -249,6 +249,27 @@ async def test_repeated_failures_pause_longer_and_success_resets(registry, setti
 
 
 @pytest.mark.asyncio
+async def test_busy_provider_hint_is_kept_instead_of_growing(registry, settings, monkeypatch):
+    """A 503 with Retry-After is the provider being busy: its hint wins every time."""
+    busy = await _add(registry, "busy", priority=1)
+    await _add(registry, "good", priority=2)
+
+    def outcome(key_id, model):
+        if key_id != busy:
+            return _ok()
+        error = ProviderAttemptError(503, "x", "The service is busy right now.", Provider.OPENAI)
+        return AttemptResult(ok=False, error=error, headers={"retry-after": "10"})
+
+    _script(monkeypatch, outcome)
+    for streak in range(1, 5):
+        await execute_with_failover(registry, MODEL, MESSAGES)
+        ttl = await registry.redis.pttl(f"pgw:pool:state:{busy}:model:{MODEL}")
+        assert ttl / 1000 == pytest.approx(10, abs=2)
+        await registry.clear_model_pause(busy, MODEL)
+        await registry.redis.hset(f"pgw:pool:streak:{busy}", MODEL, streak)
+
+
+@pytest.mark.asyncio
 async def test_unreachable_own_server_pauses_the_key(registry, settings, monkeypatch):
     monkeypatch.setattr(settings, "connect_failure_threshold", 2)
     dead = await _add(registry, "dead", provider=Provider.CUSTOM,

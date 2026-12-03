@@ -201,7 +201,7 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | :--- | :--- | :--- |
 | `PALIMPSEST_RETRY_BUDGET` | `3` | Retries after the first attempt, so a request makes at most `RETRY_BUDGET + 1` provider calls. `0` disables failover (env only; the runtime API accepts 1–20). Spending it returns `budget_exhausted`: a `429` when every try was a rate or quota limit, otherwise a `503`. |
 | `PALIMPSEST_COOLDOWN_SECONDS` | `60` | How long a key rests after a first transient provider failure (when the provider gives no retry hint). Minimum 1. |
-| `PALIMPSEST_FAILURE_BACKOFF_MAX_SECONDS` | `3600` | A key/model that keeps failing rests `COOLDOWN_SECONDS × 2^(failures−1)`, up to this. The count resets on its first success, on a manual clear or resume. Tunable. |
+| `PALIMPSEST_FAILURE_BACKOFF_MAX_SECONDS` | `300` | A key/model that keeps failing rests `COOLDOWN_SECONDS × 2^(failures−1)`, up to this. The count resets on its first success, on a manual clear or resume. Tunable. |
 | `PALIMPSEST_CONNECT_FAILURE_THRESHOLD` | `2` | Consecutive "cannot connect" failures after which a key with its own `base_url` (a self-hosted server) rests like a failing key. Hosted providers are never paused for a connection failure. |
 | `PALIMPSEST_ROUTING_STRATEGY` | `priority` | How keys serving the same model share traffic: `priority`, `round_robin`, `least_used` or `weighted`. See [Routing strategies](#routing-strategies). Tunable. |
 | `PALIMPSEST_AUTO_RESUME_SUSPENDED` | `true` | Re-test keys the gateway suspended after a 401/403 and resume those the provider accepts again. Keys you suspended are never touched. Tunable. |
@@ -536,7 +536,7 @@ Set `priority` and `weight` when adding or editing a key (dashboard, or `POST`/`
 
 ### A failing key backs off
 
-The first transient failure of a key/model (5xx, timeout, 429) rests it for the provider's retry hint, else `cooldown_seconds`. Each further failure in a row doubles the rest (60 s, 2 min, 4 min, ...) up to `failure_backoff_max_seconds`, so a key that keeps failing is tried less and less often instead of every minute. Its first success, a passing **Test**, **Clear pause** or **Resume** resets the count. The dashboard shows the count as `failure_streak` on the key.
+The first transient failure of a key/model (5xx, timeout, 429) rests it for the provider's retry hint, else `cooldown_seconds`. A 5xx that carries a retry hint (a busy provider) always rests for that hint and does not grow. Each further failure in a row doubles the rest (60 s, 2 min, 4 min, ...) up to `failure_backoff_max_seconds` (default 5 min), so a key that keeps failing is tried less and less often instead of every minute. Its first success, a passing **Test**, **Clear pause** or **Resume** resets the count. The dashboard shows the count as `failure_streak` on the key.
 
 A connection failure (DNS, connection refused) on a hosted provider is most likely the gateway's own network, so nothing is paused. On a key with its own `base_url`, that server is down: after `PALIMPSEST_CONNECT_FAILURE_THRESHOLD` failures in a row the whole key rests with the same back-off, and the circuit breaker counts it for that server only, not for every key of the provider.
 
