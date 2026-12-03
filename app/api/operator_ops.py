@@ -6,6 +6,7 @@ Every section degrades to ``None`` on a Redis failure, never a 500.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
@@ -21,13 +22,32 @@ from app.router.provider_gate import ProviderGate
 from app.session.store import SessionStore
 from app.settlement.read import utilization_view
 from app.store.redis_store import RedisStore
-from app.usage.store import UsageStore
+from app.usage.store import UsageStore, dropped_count
 
 logger = logging.getLogger("palimpsest.ops")
 
 router = APIRouter(tags=["operator"])
 
 _SUCCESS_OUTCOMES = {"success", "success_persist_failed", "stream_interrupted"}
+
+# Counting live sessions SCANs the whole keyspace. A Prometheus scraper (and
+# every open dashboard) hits this view every few seconds, so the count is
+# reused for this long. The client is held, not its id, so the cache cannot be
+# mistaken for another client's.
+_SESSION_COUNT_TTL_SECONDS = 30.0
+_session_count_cache: tuple[object, float, int] | None = None
+
+
+async def _live_session_count(redis) -> int:
+    """``SessionStore.live_session_count``, cached ``_SESSION_COUNT_TTL_SECONDS``."""
+    global _session_count_cache
+    now = time.monotonic()
+    cached = _session_count_cache
+    if cached is not None and cached[0] is redis and now - cached[1] < _SESSION_COUNT_TTL_SECONDS:
+        return cached[2]
+    count = await SessionStore(redis).live_session_count()
+    _session_count_cache = (redis, now, count)
+    return count
 
 
 async def build_overview(redis) -> dict:
@@ -76,7 +96,7 @@ async def build_overview(redis) -> dict:
 
     sessions = None
     try:
-        sessions = {"inflight": await SessionStore(redis).live_session_count()}
+        sessions = {"inflight": await _live_session_count(redis)}
     except Exception:
         logger.exception("ops overview: session count unavailable")
 
@@ -156,5 +176,11 @@ async def metrics(
         "Live sessions.",
         "gauge",
         [({}, sessions.get("inflight") or 0)],
+    )
+    metric(
+        "pgw_usage_records_dropped_total",
+        "Bookkeeping records dropped because too many writes were in flight (this instance).",
+        "counter",
+        [({}, dropped_count())],
     )
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")

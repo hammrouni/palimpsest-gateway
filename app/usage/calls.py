@@ -30,6 +30,24 @@ _REFUSED_MARK = "usage:calls:refused:{account}:{requested}:{outcome}"
 _REFUSED_WINDOW_S = 30
 # Expired records dropped per write: the tail empties as fast as it fills.
 _EXPIRE_BATCH = 20
+# Pop expired records off the tail in one atomic step. Read-then-pop as two
+# commands let a concurrent writer's prune pop a record this call never
+# checked (a fresh one, once the list was short); here the record checked is
+# always the one removed. ``t1`` is decoded in Lua so nothing round-trips.
+_DROP_EXPIRED_LUA = """
+local dropped = 0
+for _ = 1, tonumber(ARGV[2]) do
+  local oldest = redis.call('LINDEX', KEYS[1], -1)
+  if not oldest then break end
+  local ok, record = pcall(cjson.decode, oldest)
+  if not ok or type(record) ~= 'table' then break end
+  local stamp = tonumber(record['t1'])
+  if stamp == nil or stamp >= tonumber(ARGV[1]) then break end
+  redis.call('RPOP', KEYS[1])
+  dropped = dropped + 1
+end
+return dropped
+"""
 _PAGE = 500
 _SCAN_MAX = 20000
 
@@ -51,25 +69,19 @@ async def record(redis: Any, call: dict[str, Any]) -> None:
     pipe = redis.pipeline(transaction=False)
     pipe.lpush(_CALLS, json.dumps(call, default=str))
     pipe.ltrim(_CALLS, 0, settings.calls_max - 1)
-    pipe.lindex(_CALLS, -1)
-    oldest = (await pipe.execute())[-1]
-    await _drop_expired(redis, oldest, settings.calls_retention_days)
+    await pipe.execute()
+    await _drop_expired(redis, settings.calls_retention_days)
 
 
-async def _drop_expired(redis: Any, oldest: Any, retention_days: int) -> None:
-    """Pop records older than the retention window off the tail (a few per call)."""
+async def _drop_expired(redis: Any, retention_days: int) -> int:
+    """Pop records older than the retention window off the tail (a few per call).
+
+    Returns how many were dropped.
+    """
     cutoff = int((time.time() - retention_days * 86400) * 1000)
-    for _ in range(_EXPIRE_BATCH):
-        try:
-            stamp = json.loads(oldest.decode() if isinstance(oldest, bytes) else oldest).get("t1")
-        except (ValueError, AttributeError, TypeError):
-            stamp = None
-        if stamp is None or stamp >= cutoff:
-            return
-        await redis.rpop(_CALLS)
-        oldest = await redis.lindex(_CALLS, -1)
-        if oldest is None:
-            return
+    return int(
+        await redis.eval(_DROP_EXPIRED_LUA, 1, _CALLS, cutoff, _EXPIRE_BATCH) or 0
+    )
 
 
 async def recent(redis: Any, limit: int, account_id: str | None = None) -> list[dict[str, Any]]:

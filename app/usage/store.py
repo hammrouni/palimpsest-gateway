@@ -54,6 +54,13 @@ _THROTTLE_MARK_DEFAULT_S = 60
 _THROTTLE_MARK_MAX_S = 900
 
 _pending: set[asyncio.Task] = set()
+# Records dropped because ``usage_max_pending`` writes were already in flight.
+_dropped = 0
+
+
+def dropped_count() -> int:
+    """How many bookkeeping records were dropped at the in-flight cap (this process)."""
+    return _dropped
 
 
 def track(coro: Coroutine[Any, Any, Any]) -> None:
@@ -61,7 +68,16 @@ def track(coro: Coroutine[Any, Any, Any]) -> None:
 
     The task is held in a set so it is not garbage-collected mid-flight, and any
     error is logged and dropped: statistics must never change a client outcome.
+    When Redis is slow these writes pile up faster than they finish; past
+    ``usage_max_pending`` in flight a new one is dropped (and counted) rather
+    than growing memory and the connection-pool queue without bound.
     """
+    global _dropped
+    if len(_pending) >= get_settings().usage_max_pending:
+        coro.close()
+        _dropped += 1
+        logger.debug("usage record dropped: %d writes already in flight", len(_pending))
+        return
 
     async def guarded() -> None:
         try:

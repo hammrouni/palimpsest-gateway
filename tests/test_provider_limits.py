@@ -74,6 +74,9 @@ async def test_a_real_attempt_records_the_headers_it_got(redis, monkeypatch):
     result = await adapter.attempt(PoolRegistry(redis), key_id, "m", [{"role": "user", "content": "x"}])
 
     assert result.ok
+    from app.usage.store import drain
+
+    await drain()  # a served key's headers are recorded off the response path
     observed = await limits.get_observed(redis, key_id)
     assert observed["headers"] == {"x-ratelimit-remaining-requests": "42"}
     assert observed["updated_at"]

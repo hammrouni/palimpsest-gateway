@@ -7,6 +7,7 @@ single-attempt transport only.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
@@ -29,6 +30,7 @@ from app.router.classify import (
     pause_reason,
 )
 from app.router.exhaustion import PoolExhaustedError
+from app.router.groups import ExplicitTarget, is_explicit, resolve_explicit
 from app.router.learning import (
     needs_from_params,
     note_attempt,
@@ -38,7 +40,7 @@ from app.router.learning import (
 from app.router.provider_gate import ProviderGate
 from app.router.rebuild import RebuildHook, identity_rebuild
 from app.router.retry_hint import get_quota_reset_seconds, retry_after_seconds
-from app.router.selection import select, select_candidates
+from app.router.selection import Candidate, member_candidates, select_candidates
 from app.router.target import learn_name, resolve_target
 from app.usage.store import track
 
@@ -77,6 +79,35 @@ def _pause_text(state: str, seconds: int | None) -> str:
     minutes, secs = divmod(rest, 60)
     parts = ((hours, "h"), (minutes, "m"), (secs, "s"))
     return "".join(f"{n}{u}" for n, u in parts if n) or "0s"
+
+
+def backoff_seconds(base: int | None, streak: int) -> int:
+    """The pause after ``streak`` consecutive failures of one key/model.
+
+    The first failure keeps the provider's hint (or ``cooldown_seconds``); each
+    further one doubles the default pause, up to ``failure_backoff_max_seconds``.
+    A key that keeps failing is then tried less and less often instead of being
+    first in line again after every cooldown.
+    """
+    settings = get_settings()
+    first = int(base or settings.cooldown_seconds)
+    if streak <= 1:
+        return first
+    grown = settings.cooldown_seconds * (2 ** min(streak - 1, 20))
+    return int(min(settings.failure_backoff_max_seconds, max(first, grown)))
+
+
+def breaker_scope(provider: Provider, base_url: str | None) -> str:
+    """What one breaker covers: the provider, or one self-hosted server.
+
+    Keys of a hosted provider share its endpoint, so its trouble is shared. Keys
+    that bring their own ``base_url`` reach different servers: one dead server
+    must not stop the healthy ones.
+    """
+    if provider in BASE_URL_PROVIDERS and base_url:
+        digest = hashlib.sha256(base_url.encode()).hexdigest()[:12]
+        return f"{provider.value}@{digest}"
+    return provider.value
 
 
 async def _pause_model_for_provider(
@@ -169,10 +200,15 @@ async def _prime_stream(result: AttemptResult, provider: Provider) -> AttemptRes
 
 async def _chain(first_chunks: list, rest: object):
     """The primed chunks, then the rest of the provider's stream."""
-    for chunk in first_chunks:
-        yield chunk
-    async for chunk in rest:
-        yield chunk
+    try:
+        for chunk in first_chunks:
+            yield chunk
+        async for chunk in rest:
+            yield chunk
+    finally:
+        # A client that leaves mid-stream closes this generator: close the
+        # provider stream too, so it stops generating (and billing) at once.
+        await _close_quietly(rest)
 
 
 @dataclass(frozen=True)
@@ -251,8 +287,12 @@ async def _exhausted(
     start_time: float,
     classification: Classification | None = None,
     only_provider: Provider | None = None,
+    explicit: ExplicitTarget | None = None,
 ) -> PoolExhaustedError:
-    next_reset = await _earliest_next_reset(registry, model, only_provider)
+    if explicit is not None:
+        next_reset = await _members_next_available(registry, explicit)
+    else:
+        next_reset = await _earliest_next_reset(registry, model, only_provider)
     error = PoolExhaustedError(code, next_reset, retry_count=retry_count)
     error.trace = FailoverTrace(
         model=model,
@@ -264,6 +304,24 @@ async def _exhausted(
         end_time=time.monotonic(),
     )
     return error
+
+
+async def _members_next_available(
+    registry: PoolRegistry, target: ExplicitTarget
+) -> datetime | None:
+    """When the first paused member of a group or pin is expected back."""
+    by_id = {record.id: record for record in await registry.list()}
+    found: list[datetime] = []
+    for key_id, member_model in set(target.members):
+        record = by_id.get(key_id)
+        if record is None:
+            continue
+        available = await registry.next_available_at(
+            member_model, record.provider, records=[record]
+        )
+        if available is not None:
+            found.append(available)
+    return min(found) if found else None
 
 
 async def _short_wait(
@@ -301,9 +359,18 @@ async def capacity_refusal(
     history read. None when a key is available, or will be within
     ``failover_max_wait_seconds`` (the loop then waits for it).
     """
+    if is_explicit(model):
+        target = await resolve_explicit(registry.redis, model, await registry.list())
+        if target is not None:
+            if await member_candidates(registry, target):
+                return None
+            return await _exhausted(
+                registry, model, "pool_exhausted", [], 0, time.monotonic(),
+                explicit=target,
+            )
     if only_provider is None:
         only_provider, model = await resolve_target(registry, model)
-    if await select(registry, model, only_provider=only_provider) is not None:
+    if await select_candidates(registry, model, only_provider=only_provider):
         return None
     start = time.monotonic()
     deadline = start + get_settings().provider_timeout * 2
@@ -312,6 +379,44 @@ async def capacity_refusal(
     return await _exhausted(
         registry, model, "pool_exhausted", [], 0, start, only_provider=only_provider
     )
+
+
+async def _scopes(registry: PoolRegistry, candidates: list[Candidate]) -> dict[str, str]:
+    """The breaker scope of each candidate key (see ``breaker_scope``)."""
+    by_id = {record.id: record for record in await registry.list()}
+    out: dict[str, str] = {}
+    for c in candidates:
+        record = by_id.get(c.key_id)
+        out[c.key_id] = breaker_scope(c.provider, record.base_url if record else None)
+    return out
+
+
+async def _reset_streak(registry: PoolRegistry, key_id: str, model: str) -> None:
+    """Forget a key/model's failure streak after it served a request."""
+    try:
+        await registry.reset_failure_streak(key_id, model)
+    except KeyNotFoundError:
+        pass
+
+
+async def _pause_unreachable_server(
+    registry: PoolRegistry, key_id: str, model: str, reason: str
+) -> int | None:
+    """Rest a key whose own server cannot be reached; the pause, or None.
+
+    Only keys with their own ``base_url``: for a hosted provider a connection
+    failure is most likely the gateway's own network, and pausing every key
+    would turn a short network blip into a long refusal.
+    """
+    record = await registry.get(key_id)
+    if record is None or record.provider not in BASE_URL_PROVIDERS or not record.base_url:
+        return None
+    streak = await registry.bump_failure_streak(key_id, model)
+    if streak < get_settings().connect_failure_threshold:
+        return None
+    seconds = backoff_seconds(None, streak)
+    await registry.mark_cooldown(key_id, seconds=seconds, reason=reason)
+    return seconds
 
 
 async def execute_with_failover(
@@ -341,7 +446,9 @@ async def execute_with_failover(
     so the whole request stays inside it.
 
     ``model`` may be provider-qualified (``groq/openai/gpt-oss-120b``): the request
-    then goes only to that provider's keys. ``only_provider`` says the same when
+    then goes only to that provider's keys. ``group:<name>`` and
+    ``key:<key>/<model>`` go only to the group's members or the pinned key
+    (see ``app.router.groups``). ``only_provider`` says the same when
     the caller has already split the name.
 
     ``observer``, if given, is called (never awaited, errors ignored) with an
@@ -350,7 +457,10 @@ async def execute_with_failover(
     """
     hook = rebuild_hook or identity_rebuild
     settings = get_settings()
-    if only_provider is None:
+    explicit: ExplicitTarget | None = None
+    if is_explicit(model):
+        explicit = await resolve_explicit(registry.redis, model, await registry.list())
+    if explicit is None and only_provider is None:
         only_provider, model = await resolve_target(registry, model)
     retries_left = settings.retry_budget
     max_excluded = settings.retry_budget * 2
@@ -368,40 +478,52 @@ async def execute_with_failover(
         total_deadline = min(total_deadline, deadline)
     breaker = ProviderBreaker(registry.redis)
     gate = ProviderGate(registry.redis)
-    # Providers skipped for this request: breaker open, or at their concurrency cap.
-    blocked: set[Provider] = set()
+    # Breaker scopes and providers skipped for this request: breaker open, or at
+    # their concurrency cap.
+    blocked: set[str] = set()
+    # Only the first selection advances round-robin: retries must not skip keys.
+    rotate = True
+
+    async def next_candidate() -> Candidate | None:
+        nonlocal rotate
+        if explicit is not None:
+            candidates = await member_candidates(
+                registry, explicit, excluded=frozenset(excluded), rotate=rotate,
+            )
+        else:
+            candidates = await select_candidates(
+                registry, model, excluded=frozenset(excluded),
+                preferred_provider=preferred_provider,
+                only_provider=only_provider, rotate=rotate,
+            )
+        rotate = False
+        if not blocked:
+            return candidates[0] if candidates else None
+        scopes = await _scopes(registry, candidates)
+        return next(
+            (
+                c for c in candidates
+                if scopes[c.key_id] not in blocked and c.provider.value not in blocked
+            ),
+            None,
+        )
 
     while True:
         if time.monotonic() >= total_deadline:
             raise await _exhausted(
                 registry, model, "budget_exhausted", attempts, retry_count,
-                start_time, None, only_provider,
+                start_time, None, only_provider, explicit=explicit,
             )
 
         candidate = None
         if len(excluded) <= max_excluded:
-            if not blocked:
-                candidate = await select(
-                    registry, model, excluded=frozenset(excluded),
-                    preferred_provider=preferred_provider, only_provider=only_provider,
-                )
-            else:
-                candidate = next(
-                    (
-                        c
-                        for c in await select_candidates(
-                            registry, model, excluded=frozenset(excluded),
-                            preferred_provider=preferred_provider,
-                            only_provider=only_provider,
-                        )
-                        if c.provider not in blocked
-                    ),
-                    None,
-                )
+            candidate = await next_candidate()
         if candidate is None:
-            pause = await _short_wait(
-                registry, model, waited, total_deadline, only_provider
-            )
+            pause = None
+            if explicit is None:
+                pause = await _short_wait(
+                    registry, model, waited, total_deadline, only_provider
+                )
             if pause is not None:
                 # A key is back in a moment: wait rather than refuse. Keys that
                 # failed are still held back by their own pause markers.
@@ -411,11 +533,14 @@ async def execute_with_failover(
                 continue
             raise await _exhausted(
                 registry, model, "pool_exhausted", attempts, retry_count, start_time,
-                only_provider=only_provider,
+                only_provider=only_provider, explicit=explicit,
             )
 
-        if await breaker.is_open(candidate.provider):
-            blocked.add(candidate.provider)
+        # A group or key-pin member names its own model.
+        attempt_model = candidate.model or model
+        scope = (await _scopes(registry, [candidate]))[candidate.key_id]
+        if await breaker.is_open(scope):
+            blocked.add(scope)
             continue
         slot = uuid.uuid4().hex
         if not await gate.acquire(
@@ -423,20 +548,22 @@ async def execute_with_failover(
             cap=settings.provider_max_concurrent,
             ttl_seconds=settings.provider_timeout * 2,
         ):
-            blocked.add(candidate.provider)
+            blocked.add(candidate.provider.value)
             continue
 
         track(note_attempt(registry.redis, candidate.key_id))
         _notify(observer, {
             "kind": "attempt", "n": len(attempts) + 1, "key_id": candidate.key_id,
-            "provider": candidate.provider.value, "model": model,
+            "provider": candidate.provider.value, "model": attempt_model,
         })
         attempt_started = time.monotonic()
         try:
-            result = await adapter_attempt(registry, candidate.key_id, model, messages, **params)
+            result = await adapter_attempt(
+                registry, candidate.key_id, attempt_model, messages, **params
+            )
         except CandidateGoneError:
             await gate.release(candidate.provider, slot)
-            excluded.add(candidate.key_id)
+            excluded.add(candidate.ident)
             attempts.append(
                 AttemptRecord(
                     key_id=candidate.key_id,
@@ -466,7 +593,7 @@ async def execute_with_failover(
         attempt_ms = int((time.monotonic() - attempt_started) * 1000)
         _notify(observer, {
             "kind": "result", "key_id": candidate.key_id, "provider": candidate.provider.value,
-            "model": model, "ok": result.ok,
+            "model": attempt_model, "ok": result.ok,
             "status_code": None if result.ok else result.error.status_code,
             "classification": None if result.ok else classify(result.error).state,
             "cause": None if result.ok else pause_reason(result.error),
@@ -474,9 +601,10 @@ async def execute_with_failover(
         })
 
         if result.ok:
-            await _guard(breaker.record_success(candidate.provider))
-            learned_as = await learn_name(registry, candidate.provider, model)
+            await _guard(breaker.record_success(scope))
+            learned_as = await learn_name(registry, candidate.provider, attempt_model)
             track(record_success(registry.redis, learned_as, candidate.key_id, needs))
+            track(_reset_streak(registry, candidate.key_id, attempt_model))
             attempts.append(
                 AttemptRecord(
                     key_id=candidate.key_id,
@@ -485,12 +613,12 @@ async def execute_with_failover(
                     outcome="success",
                     status_code=None,
                     timestamp=time.monotonic(),
-                    model=model,
+                    model=attempt_model,
                     ms=attempt_ms,
                 )
             )
             trace = FailoverTrace(
-                model=model, attempts=tuple(attempts), terminal="success",
+                model=attempt_model, attempts=tuple(attempts), terminal="success",
                 retry_count=retry_count, start_time=start_time,
                 end_time=time.monotonic(),
             )
@@ -501,24 +629,32 @@ async def execute_with_failover(
         pause_seconds: int | None = None
         connectivity = is_connectivity_error(result.error)
         if _counts_against_provider(result.error, connectivity):
-            await _guard(breaker.record_failure(candidate.provider))
+            await _guard(breaker.record_failure(scope))
         # Teach the gateway what blocked this attempt, so other requests avoid it.
-        learned_as = await learn_name(registry, candidate.provider, model)
+        learned_as = await learn_name(registry, candidate.provider, attempt_model)
         track(record_failure(
             registry.redis, learned_as, candidate.key_id, needs,
             result.error, classification.state, result.headers, connectivity,
         ))
         try:
             if classification.state == "transient" and connectivity:
-                # We could not reach the provider (DNS, refused). The key and
-                # model are fine, so nothing is paused; the loop just rotates.
-                pass
+                # We could not reach the provider (DNS, refused). For a hosted
+                # provider that is our network, not the key: nothing is paused.
+                # A key with its own server is different: that server is down,
+                # so after a few failures in a row the whole key rests.
+                pause_seconds = await _pause_unreachable_server(
+                    registry, candidate.key_id, attempt_model, reason
+                )
             elif classification.state == "transient":
                 # Only this model cools down; the key's other models stay
-                # routable. The provider's own retry hint wins over the default.
-                pause_seconds = retry_after_seconds(result.error.message, result.headers)
+                # routable. The provider's own retry hint wins over the default
+                # for a first failure; repeated failures back off further.
+                streak = await registry.bump_failure_streak(candidate.key_id, attempt_model)
+                pause_seconds = backoff_seconds(
+                    retry_after_seconds(result.error.message, result.headers), streak
+                )
                 await registry.mark_cooldown(
-                    candidate.key_id, model=model, seconds=pause_seconds, reason=reason
+                    candidate.key_id, model=attempt_model, seconds=pause_seconds, reason=reason
                 )
             elif classification.state == "exhausted":
                 # A spent quota is per key, so the whole key pauses. The pause
@@ -546,14 +682,15 @@ async def execute_with_failover(
                         result.error.message, result.headers
                     ) or settings.cooldown_seconds
                 await registry.mark_cooldown(
-                    candidate.key_id, model=model, seconds=pause_seconds, reason=reason
+                    candidate.key_id, model=attempt_model, seconds=pause_seconds,
+                    reason=reason,
                 )
                 if result.error.status_code == 404:
                     # A model the provider no longer lists is gone for every key
                     # of that provider: pause it on all of them now instead of
                     # spending one retry per key to learn the same thing.
                     await _pause_model_for_provider(
-                        registry, candidate, model, pause_seconds, reason
+                        registry, candidate, attempt_model, pause_seconds, reason
                     )
         except KeyNotFoundError:
             pass
@@ -565,7 +702,7 @@ async def execute_with_failover(
             "reason=%s pause=%s detail=%s",
             candidate.key_id,
             candidate.provider.value,
-            model,
+            attempt_model,
             result.error.status_code,
             classification.state,
             reason,
@@ -581,13 +718,13 @@ async def execute_with_failover(
                 outcome="failed",
                 status_code=result.error.status_code,
                 timestamp=time.monotonic(),
-                model=model,
+                model=attempt_model,
                 ms=attempt_ms,
                 reason=reason,
                 detail=" ".join(redact(result.error.message or "").split())[:400] or None,
             )
         )
-        excluded.add(candidate.key_id)
+        excluded.add(candidate.ident)
         preferred_provider = candidate.provider
 
         if classification.state == "fatal" or first_byte_committed:
@@ -596,7 +733,7 @@ async def execute_with_failover(
                 else "fatal"
             )
             trace = FailoverTrace(
-                model=model, attempts=tuple(attempts), terminal=terminal,
+                model=attempt_model, attempts=tuple(attempts), terminal=terminal,
                 retry_count=retry_count, classification=classification,
                 start_time=start_time, end_time=time.monotonic(),
             )
@@ -605,7 +742,7 @@ async def execute_with_failover(
         if retries_left == 0:
             raise await _exhausted(
                 registry, model, "budget_exhausted", attempts, retry_count,
-                start_time, classification, only_provider,
+                start_time, classification, only_provider, explicit=explicit,
             )
 
         retries_left -= 1

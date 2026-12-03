@@ -22,9 +22,10 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # section label -> the operator API surface it is backed by.
 _SECTION_ENDPOINTS: list[tuple[str, str]] = [
-    ("Pool Keys", "/v1/operator/pool/keys"),
-    ("Utilization & Failover", "/v1/operator/pool/utilization"),
-    ("Utilization & Failover", "/v1/operator/pool/failover-events"),
+    ("Keys", "/v1/operator/pool/keys"),
+    ("Keys", "/v1/operator/pool/utilization"),
+    ("Keys", "/v1/operator/pool/failover-events"),
+    ("Keys", "/v1/operator/pool/groups"),
     ("Users", "/operator/v1/accounts"),
     ("Configuration", "/operator/v1/config"),
 ]

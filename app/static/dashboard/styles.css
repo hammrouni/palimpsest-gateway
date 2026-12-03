@@ -2642,3 +2642,327 @@ h4 {
     font-size: 16px;
   }
 }
+
+/* -- live refresh: "Updated 12s ago" ------------------------------------------ */
+
+.page-updated {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.page-updated[hidden] {
+  display: none;
+}
+
+/* -- links to a key or a user, anywhere -------------------------------------- */
+
+.entity-link {
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.entity-link:hover {
+  text-decoration: underline;
+}
+
+.entity-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.copy-button {
+  margin-left: 6px;
+  padding: 1px 8px;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.copy-button:hover {
+  background: var(--head-bg);
+}
+
+.model-string {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.model-string code {
+  padding: 1px 6px;
+  font-size: 12px;
+  word-break: break-all;
+  background: var(--head-bg);
+  border-radius: 5px;
+}
+
+/* -- the Keys table: a row opens its drawer ----------------------------------- */
+
+.pool-keys-table tbody tr.is-clickable {
+  cursor: pointer;
+}
+
+.pool-keys-table tbody tr.is-selected td {
+  background: var(--accent-soft);
+}
+
+.pool-keys-table .key-name-cell .cell-id {
+  display: block;
+}
+
+.lf-tab.has-alert::after {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  vertical-align: middle;
+  background: var(--brand-orange);
+  border-radius: 50%;
+}
+
+.key-tab-panel[hidden] {
+  display: none;
+}
+
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.section-head .note {
+  flex: 1 1 320px;
+  margin: 0;
+}
+
+.stack-tight {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.member-list,
+.plain-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.plain-list {
+  padding-left: 0;
+  list-style: none;
+}
+
+.plain-list li + li,
+.member-list li + li {
+  margin-top: 4px;
+}
+
+.pin-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+/* -- group editor ------------------------------------------------------------- */
+
+.member-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.member-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1.2fr) minmax(0, 1fr) auto auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.member-row select {
+  min-width: 0;
+}
+
+.member-rank {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: right;
+}
+
+.form-grid > .form-section {
+  grid-column: 1 / -1;
+  margin-bottom: 0;
+}
+
+.strategy-map {
+  gap: 8px;
+}
+
+.strategy-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 160px) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+/* -- side drawer: one key or one user ---------------------------------------- */
+
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100vw);
+  background: var(--surface);
+  color: var(--text);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+
+.drawer[hidden] {
+  display: none;
+}
+
+.drawer-head {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 16px 16px 8px 24px;
+}
+
+.drawer-heading {
+  min-width: 0;
+}
+
+.drawer-title {
+  margin: 0 0 6px;
+  font-size: 18px;
+  overflow-wrap: anywhere;
+}
+
+.drawer-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 24px 8px;
+}
+
+.drawer-page-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.drawer-status {
+  flex: 0 0 auto;
+  padding: 0 24px;
+}
+
+.drawer-status .status {
+  margin: 0;
+}
+
+.drawer-tabs {
+  flex: 0 0 auto;
+  margin: 4px 0 0;
+  padding: 0 16px;
+}
+
+.drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 24px 40px;
+}
+
+.drawer-section {
+  margin: 0 0 20px;
+}
+
+.drawer-section h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.drawer-summary {
+  margin-bottom: 16px;
+}
+
+.drawer-form-foot {
+  position: sticky;
+  bottom: -40px;
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  padding: 12px 0;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.fact-list {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0;
+}
+
+.fact-list dt {
+  color: var(--muted);
+}
+
+.fact-list dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.try-failed {
+  color: var(--error);
+}
+
+@media (max-width: 860px) {
+  .drawer {
+    width: 100vw;
+  }
+
+  .member-row {
+    grid-template-columns: 20px minmax(0, 1fr) auto auto auto;
+  }
+
+  .member-row select:nth-of-type(2) {
+    grid-column: 2 / -1;
+  }
+}
+
+.stack-tight > button,
+.drawer-section > button {
+  align-self: flex-start;
+}
+
+.strategy-map > button {
+  align-self: flex-start;
+}

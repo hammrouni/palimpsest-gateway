@@ -335,6 +335,7 @@ async def test_session_index_sweep_runs_at_most_once_per_interval(redis):
     await redis.delete(store._session_key("acc", "dead"))
 
     await redis.delete("pgw:user:acc:sessions:swept")
+    store._sweep_gate().clear()  # and the in-process memory of it
     await store.get_metadata("acc", "live")
     assert set(await redis.zrange(store._sessions_index_key("acc"), 0, -1)) == {"live"}
 

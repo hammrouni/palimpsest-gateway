@@ -294,12 +294,20 @@ async def test_turn_settle_reports_a_failed_settlement(monkeypatch):
 
     async def failed(*args, **kwargs):
         return SettlementResult(
+            settled_key=None, settled=False, event_key="k", new_used=None, failed=True
+        )
+
+    async def no_op(*args, **kwargs):
+        # Cap guard, duplicate or no key served: nothing moved, nothing broke.
+        return SettlementResult(
             settled_key=None, settled=False, event_key="k", new_used=None
         )
 
-    monkeypatch.setattr(chat_module, "settle", failed)
     trace = FailoverTrace(model="m", attempts=(), terminal="success", retry_count=0)
+    monkeypatch.setattr(chat_module, "settle", failed)
     assert await turn.settle(trace, 200, quiet=True) is False
+    monkeypatch.setattr(chat_module, "settle", no_op)
+    assert await turn.settle(trace, 200, quiet=True) is True
 
 
 # -- settings sanity -----------------------------------------------------

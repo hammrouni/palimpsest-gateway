@@ -261,15 +261,20 @@ function drawSupermodeRanking(data) {
   supermodePage.rankingBox.replaceChildren(lead, table);
 }
 
+/* Created on first use: latestOnly lives in app.js, which loads after this file. */
+let supermodeRankingLoad = null;
+
 async function loadSupermodeRanking() {
   const needs = supermodePage.needs;
   const tokens = Math.max(1, Math.floor(Number(needs.tokens) || 0));
   const query = '?tokens=' + tokens + '&vision=' + needs.vision + '&tools=' + needs.tools;
   supermodePage.rankingBox.replaceChildren(el('p', 'note', 'Ranking the models…'));
   try {
-    drawSupermodeRanking(await apiFetch(SUPERMODE_RANKING_PATH + query));
+    /* Latest wins: a slow ranking for the previous needs never replaces this one. */
+    supermodeRankingLoad = supermodeRankingLoad || latestOnly();
+    drawSupermodeRanking(await supermodeRankingLoad(() => apiFetch(SUPERMODE_RANKING_PATH + query)));
   } catch (err) {
-    if (!(err instanceof SignedOut)) {
+    if (!ignorable(err)) {
       supermodePage.rankingBox.replaceChildren(el('p', 'note', err.message));
     }
   }
@@ -312,7 +317,7 @@ function smRecent(events) {
   return dataTable(
     [
       { label: 'Time', cell: (row) => formatDate(row.ts) },
-      { label: 'Client', cell: (row) => (row.account_id ? idCell(accountLabel(row.account_id), row.account_id) : '—') },
+      { label: 'Client', cell: (row) => (row.account_id ? userLink(row.account_id, accountLabel(row.account_id)) : '—') },
       {
         label: 'Needed',
         cell: (row) => {
@@ -336,7 +341,7 @@ function smLimits(limits) {
   }
   return dataTable(
     [
-      { label: 'Key', cell: (row) => idCell(row.label || shortId(row.key_id), row.key_id) },
+      { label: 'Key', cell: (row) => keyLink(row.key_id, row.label || shortId(row.key_id)) },
       { label: 'Provider', cell: (row) => providerName(row.provider) },
       { label: 'Learned limit', cell: (row) => row.requests_per_minute + ' requests / minute' },
     ],
@@ -382,14 +387,19 @@ function drawSupermode(data) {
   loadSupermodeRanking();
 }
 
-async function loadSupermode() {
-  await runLoad(supermodePage, 'Loading supermode…', async () => {
-    const [data] = await Promise.all([apiFetch(SUPERMODE_PATH + '?days=' + supermodePage.days), loadAccountNames().catch(() => null)]);
-    supermodePage.data = data;
-    const total = data.stats.totals.requests;
-    supermodePage.panel.report(total ? plural(total, 'supermode request') + ' in the last ' + plural(data.stats.days, 'day') + '.' : 'No supermode request in this range yet.', 'ok');
-    drawSupermode(data);
-  });
+async function loadSupermode({ quiet = false } = {}) {
+  await runLoad(
+    supermodePage,
+    'Loading supermode…',
+    () => Promise.all([apiFetch(SUPERMODE_PATH + '?days=' + supermodePage.days), loadAccountNames().catch(() => null)]),
+    ([data]) => {
+      supermodePage.data = data;
+      const total = data.stats.totals.requests;
+      supermodePage.panel.report(total ? plural(total, 'supermode request') + ' in the last ' + plural(data.stats.days, 'day') + '.' : 'No supermode request in this range yet.', 'ok');
+      drawSupermode(data);
+    },
+    { quiet }
+  );
 }
 
 function renderSupermode(view) {
@@ -400,7 +410,7 @@ function renderSupermode(view) {
     description: 'Request the model ' + SUPERMODE_NAME + ' and the gateway picks the best model that can serve it right now.',
     status: supermodePage.panel,
     actions: [refreshButton(() => loadSupermode())],
-    tools: [rangeSelect(supermodePage, loadSupermode)],
+    tools: [rangeSelect(supermodePage, () => loadSupermode())],
     content: [supermodePage.body],
   });
   loadSupermode();

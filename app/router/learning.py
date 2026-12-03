@@ -225,10 +225,14 @@ async def _sent_last_minute(redis: Any, key_id: str) -> int:
     return int(await redis.zcount(_KEY_SENT.format(key_id=key_id), _window_start(), "+inf"))
 
 
-async def keys_at_learned_limit(redis: Any, key_ids: list[str]) -> set[str]:
-    """Keys that already sent their learned requests-per-minute in the last 60 seconds."""
+async def key_load(redis: Any, key_ids: list[str]) -> tuple[set[str], dict[str, int]]:
+    """``(keys at their learned limit, requests sent in the last 60 s per key)``.
+
+    One pipelined read serves both the learned-limit check and the
+    ``least_used`` routing strategy.
+    """
     if not key_ids:
-        return set()
+        return set(), {}
     start = _window_start()
     try:
         pipe = redis.pipeline(transaction=False)
@@ -238,12 +242,20 @@ async def keys_at_learned_limit(redis: Any, key_ids: list[str]) -> set[str]:
         values = await pipe.execute()
     except Exception:
         logger.warning("could not read learned key limits", exc_info=True)
-        return set()
+        return set(), {}
     full: set[str] = set()
+    sent_by_key: dict[str, int] = {}
     for i, key_id in enumerate(key_ids):
         rpm, sent = values[2 * i], values[2 * i + 1]
+        sent_by_key[key_id] = int(sent or 0)
         if rpm is not None and int(sent) >= int(rpm):
             full.add(key_id)
+    return full, sent_by_key
+
+
+async def keys_at_learned_limit(redis: Any, key_ids: list[str]) -> set[str]:
+    """Keys that already sent their learned requests-per-minute in the last 60 seconds."""
+    full, _sent = await key_load(redis, key_ids)
     return full
 
 

@@ -48,8 +48,15 @@ function liveCallOk(call) {
   return call.done && liveOk(call.status_code);
 }
 
-function liveAttemptLabel(attempt) {
-  return providerName(attempt.provider) + ' · ' + liveKey(attempt.key_id) + ' · ' + (attempt.model || 'model?');
+/* "Groq · Groq main · llama-3": the key part opens that key's drawer. */
+function liveAttemptText(attempt) {
+  const text = el('span', 'lf-try-text');
+  text.append(
+    providerName(attempt.provider) + ' · ',
+    keyLink(attempt.key_id, liveKey(attempt.key_id)),
+    ' · ' + (attempt.model || 'model?')
+  );
+  return text;
 }
 
 /* One line per provider try: whether it worked, which key and model, how long. */
@@ -65,7 +72,7 @@ function liveTries(call) {
     const tone = attempt.ok === null ? 'wait' : attempt.ok ? 'ok' : 'bad';
     line.append(
       el('span', 'lf-try-mark lf-try-mark--' + tone, mark),
-      el('span', 'lf-try-text', liveAttemptLabel(attempt)),
+      liveAttemptText(attempt),
       el('span', 'lf-try-note', (attempt.ok === false ? (attempt.status_code || 'no answer') + ' · ' : '') + (attempt.ms === null || attempt.ms === undefined ? '' : fmtMs(attempt.ms)))
     );
     box.append(line);
@@ -236,7 +243,7 @@ function liveDrawCalls() {
     dataTable(
       [
         { label: 'Time', cell: (call) => liveWhen(call.t0) },
-        { label: 'Client', cell: (call) => idCell(liveClient(call.account_id), call.account_id || '') },
+        { label: 'Client', cell: (call) => (call.account_id ? userLink(call.account_id, liveClient(call.account_id)) : liveClient(call.account_id)) },
         { label: 'Asked for', cell: liveAskedCell },
         { label: 'Served by (provider · key · model)', cell: liveTries },
         { label: 'Result · time · tokens in / out', cell: liveResultCell },
@@ -416,7 +423,7 @@ function liveDrawKeys() {
     el('p', 'note', NUMBER_FORMAT.format(list.length) + ' key and model pair(s)' + (list.length === all.length ? '' : ' of ' + NUMBER_FORMAT.format(all.length)) + '. Counts come from the calls above; a pair with no call is a key that can serve the model but has not been asked.'),
     dataTable(
       [
-        { label: 'Key', cell: (entry) => idCell(liveKey(entry.key_id) + (entry.provider ? ' · ' + providerName(entry.provider) : ''), entry.key_id) },
+        { label: 'Key', cell: (entry) => keyLink(entry.key_id, liveKey(entry.key_id) + (entry.provider ? ' · ' + providerName(entry.provider) : '')) },
         { label: 'Key state', cell: (entry) => el('span', 'badge badge--' + (STATE_LABELS[entry.state] ? entry.state : 'suspended'), STATE_LABELS[entry.state] || entry.state) },
         { label: 'Calls', cell: (entry) => String(entry.calls) },
         { label: 'Answered', cell: (entry) => String(entry.ok) },

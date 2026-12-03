@@ -23,6 +23,36 @@ return 0
 """
 
 
+# The auth lookup in one round trip: hash -> key id -> key record -> owner
+# account. Every request authenticates, and four sequential reads made auth the
+# largest share of a request's Redis latency. The Python side re-applies the id
+# validation and status checks, so the outcome is the same as the four reads.
+# (Keys are derived inside the script; the gateway runs against one Redis node.)
+_AUTH_LUA = """
+local key_id = redis.call('GET', KEYS[1])
+if not key_id then
+  return {}
+end
+local key_record = redis.call('HGETALL', 'pgw:user:api_key:' .. key_id)
+local owner = nil
+for i = 1, #key_record, 2 do
+  if key_record[i] == 'account_id' then owner = key_record[i + 1] end
+end
+local account = {}
+if owner and owner ~= '' then
+  account = redis.call('HGETALL', 'pgw:user:account:' .. owner)
+end
+return {key_id, key_record, account}
+"""
+
+
+def _pairs(values: Any) -> dict[Any, Any]:
+    """A Lua ``HGETALL`` reply (flat key/value list) as a dict."""
+    if not values:
+        return {}
+    return {values[i]: values[i + 1] for i in range(0, len(values) - 1, 2)}
+
+
 def _is_valid_id(value: str) -> bool:
     """Check that a path-supplied id is a well-formed UUID.
 
@@ -56,6 +86,7 @@ class RedisStore:
         """
         self.redis = redis
         self._last_used_written: dict[str, float] = {}
+        self._auth_script = None
 
     def _decode_dict(self, data: dict[Any, Any]) -> dict[str, Any]:
         """Decode Redis response (handles bytes from fakeredis).
@@ -246,21 +277,26 @@ class RedisStore:
             Account dict (with the resolved ``key_id`` included) or None if
             key invalid/revoked
         """
-        key_id = await self.redis.get(
-            f"pgw:user:api_key:by_hash:{key_hash}",
-        )
-        if not key_id:
+        if self._auth_script is None:
+            self._auth_script = self.redis.register_script(_AUTH_LUA)
+        reply = await self._auth_script(keys=[f"pgw:user:api_key:by_hash:{key_hash}"])
+        if not reply:
             return None
-
+        key_id, raw_key, raw_account = reply
         if isinstance(key_id, bytes):
             key_id = key_id.decode()
 
-        key_record = await self.get_key(key_id)
+        # Same checks as get_key / get_account: malformed ids never resolve.
+        key_record = self._decode_dict(_pairs(raw_key)) if _is_valid_id(key_id) else {}
         if not key_record or key_record.get("status") != "active":
             return None
 
         owner_id = key_record.get("account_id")
-        account = await self.get_account(owner_id) if owner_id else None
+        account = (
+            self._decode_dict(_pairs(raw_account))
+            if owner_id and _is_valid_id(owner_id)
+            else {}
+        )
         if not account or account.get("status") != "active":
             return None
 

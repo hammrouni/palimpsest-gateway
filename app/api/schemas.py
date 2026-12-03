@@ -77,6 +77,11 @@ class PoolKeyRecordResponse(BaseModel):
     base_url: str | None = None
     # Whether supermode may pick the models this key serves.
     supermode: bool = True
+    # Routing order (lower first) and the weighted strategy's share.
+    priority: int = 100
+    weight: int = 1
+    # Consecutive failures per model since the last success.
+    failure_streak: dict[str, int] = {}
     state: str
     operator_id: str | None = None
     last_modified_by: str | None = None

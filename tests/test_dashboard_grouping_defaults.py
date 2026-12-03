@@ -16,7 +16,7 @@ def _source() -> str:
 def test_key_tables_default_to_grouping_by_provider():
     js = _source()
 
-    assert "savedChoice('group.keys', 'provider'" in js
+    # Pool Keys and Utilization & Failover merged into one Keys table.
     assert "savedChoice('group.poolKeys', 'provider'" in js
     # Usage and Requests keep their own defaults (by model / ungrouped).
     assert "savedChoice('group.usage', 'model'" in js
@@ -26,7 +26,7 @@ def test_key_tables_default_to_grouping_by_provider():
 def test_every_grouping_choice_is_saved_when_changed():
     js = _source()
 
-    for name in ("group.keys", "group.poolKeys", "group.usage", "group.requests"):
+    for name in ("group.poolKeys", "group.usage", "group.requests"):
         assert f"saveChoice('{name}'" in js, name
 
 

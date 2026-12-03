@@ -38,6 +38,11 @@ _TUNABLE_FIELDS = _CORE_TUNABLES | {
     "share_models_by_provider",
     "master_model",
     "provider_master_models",
+    "routing_strategy",
+    "model_routing_strategies",
+    "failure_backoff_max_seconds",
+    "auto_resume_suspended",
+    "auto_resume_interval_seconds",
 }
 
 # Credentials and infrastructure that must never cross this boundary.

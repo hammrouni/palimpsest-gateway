@@ -162,6 +162,12 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PALIMPSEST_REDIS_URL` | `redis://localhost:6379/0` | Store location. Compose sets this to `redis://redis:6379/0`. |
+| `PALIMPSEST_REDIS_MAX_CONNECTIONS` | `200` | Most Redis connections one instance opens. When all are busy a request waits for one (see below) instead of failing. |
+| `PALIMPSEST_REDIS_POOL_TIMEOUT` | `2.0` | Seconds a request waits for a free Redis connection before the call fails (and the request answers `503`). |
+| `PALIMPSEST_REDIS_SOCKET_TIMEOUT` | `5.0` | Seconds one Redis command may take before it fails, so a stalled Redis cannot hang a request or hold its session lock. |
+| `PALIMPSEST_REDIS_SOCKET_CONNECT_TIMEOUT` | `2.0` | Seconds to open a Redis connection. |
+| `PALIMPSEST_REDIS_HEALTH_CHECK_INTERVAL` | `30` | A connection idle this many seconds is pinged before reuse. `0` disables. |
+| `PALIMPSEST_USAGE_MAX_PENDING` | `1000` | Background bookkeeping writes (statistics, call history, Live Flow) in flight at once. Past it a record is dropped rather than queued; drops are counted in `pgw_usage_records_dropped_total` on `/metrics`. |
 | `PALIMPSEST_ALLOW_SIGNUP` | `true` | Self-service `POST /v1/accounts`. Set `false` on any reachable gateway; account creation then needs an operator key. |
 | `PALIMPSEST_CONFIG_REFRESH_SECONDS` | `5` | How often each instance re-reads runtime overrides. `0` disables. |
 | `PALIMPSEST_CORS_ORIGINS` | `[]` | JSON array of allowed origins. Empty means no cross-origin access. The dashboard is same-origin and non-browser clients ignore CORS, so nothing extra is needed by default. |
@@ -182,7 +188,8 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | `PALIMPSEST_CALLS_RETENTION_DAYS` | `7` | Days the per-request call history (Live Flow) is kept. 1 to 90. |
 | `PALIMPSEST_CALLS_MAX` | `100000` | Hard cap on call-history records, whatever their age. 500 to 1000000. |
 | `PALIMPSEST_SESSION_LOCK_WAIT_MS` | `120000` | Total wait budget for a session turn lock before rejecting. |
-| `PALIMPSEST_SESSION_LOCK_POLL_MS` | `100` | Lock acquisition poll interval. |
+| `PALIMPSEST_SESSION_LOCK_POLL_MS` | `50` | First wait between lock attempts; each later wait doubles, up to 1 s (jittered). A client that disconnects while waiting leaves the queue at once (logged `499 client_closed`, not charged). |
+| `PALIMPSEST_STREAM_MAX_SECONDS` | `600` | A streamed reply still running this many seconds after the request arrived is cut: one SSE error event `stream_deadline_exceeded`, no `[DONE]`, recorded as `stream_interrupted`. The provider call is metered and the session lock released. |
 | `PALIMPSEST_VERBATIM_TURNS_N` | `4` | Recent turns kept verbatim in the failover context. Minimum 1. |
 | `PALIMPSEST_REQUEST_LOG_PROMPTS` | `false` | Log the current turn's prompts. Stored history is never logged. |
 
@@ -191,7 +198,12 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PALIMPSEST_RETRY_BUDGET` | `3` | Retries after the first attempt, so a request makes at most `RETRY_BUDGET + 1` provider calls. `0` disables failover (env only; the runtime API accepts 1–20). Spending it returns `budget_exhausted`: a `429` when every try was a rate or quota limit, otherwise a `503`. |
-| `PALIMPSEST_COOLDOWN_SECONDS` | `60` | How long a key rests after a transient provider failure. Minimum 1. |
+| `PALIMPSEST_COOLDOWN_SECONDS` | `60` | How long a key rests after a first transient provider failure (when the provider gives no retry hint). Minimum 1. |
+| `PALIMPSEST_FAILURE_BACKOFF_MAX_SECONDS` | `3600` | A key/model that keeps failing rests `COOLDOWN_SECONDS × 2^(failures−1)`, up to this. The count resets on its first success, on a manual clear or resume. Tunable. |
+| `PALIMPSEST_CONNECT_FAILURE_THRESHOLD` | `2` | Consecutive "cannot connect" failures after which a key with its own `base_url` (a self-hosted server) rests like a failing key. Hosted providers are never paused for a connection failure. |
+| `PALIMPSEST_ROUTING_STRATEGY` | `priority` | How keys serving the same model share traffic: `priority`, `round_robin`, `least_used` or `weighted`. See [Routing strategies](#routing-strategies). Tunable. |
+| `PALIMPSEST_AUTO_RESUME_SUSPENDED` | `true` | Re-test keys the gateway suspended after a 401/403 and resume those the provider accepts again. Keys you suspended are never touched. Tunable. |
+| `PALIMPSEST_AUTO_RESUME_INTERVAL_SECONDS` | `300` | How often that re-test runs (30–86400). Tunable. |
 | `PALIMPSEST_FAILOVER_MAX_WAIT_SECONDS` | `0` | When every key for the model is paused but one comes back within this many seconds, the request waits for it instead of answering `429`. `0` turns it off; at most 30. The wait holds the session lock, so keep it short. |
 | `PALIMPSEST_BREAKER_FAIL_THRESHOLD` | `5` | Provider-wide failures (5xx, timeout, unreachable) inside the window that open a provider's [circuit breaker](#provider-protection). Minimum 1. |
 | `PALIMPSEST_BREAKER_WINDOW_SECONDS` | `60` | Window in which those failures are counted. Minimum 1. |
@@ -230,6 +242,11 @@ The settings marked *tunable* below can be changed without a restart, via `PATCH
 | `share_models_by_provider` | boolean; see [Model sharing and master models](#model-sharing-and-master-models) |
 | `master_model` | a model some key serves, or `null` to turn it off |
 | `provider_master_models` | `{"<provider>": "<model>"}`, each model served by that provider's keys; a blank model removes that provider's master |
+| `routing_strategy` | `priority`, `round_robin`, `least_used` or `weighted` |
+| `model_routing_strategies` | `{"<model>": "<strategy>"}`; a blank strategy removes that model's override |
+| `failure_backoff_max_seconds` | 1–86400 |
+| `auto_resume_suspended` | boolean |
+| `auto_resume_interval_seconds` | 30–86400 |
 
 Only these names are accepted. Credentials, the master key and the store URL are deliberately *not* runtime-tunable — a dashboard must never be a way to write a credential. An unrecognised key is rejected; a known key sent as `null` is refused, because assigning `null` onto a required setting would break arithmetic at request time.
 
@@ -320,6 +337,29 @@ A model name is not always unique: two providers can serve the same one, with di
 
 Set `PALIMPSEST_LIST_PROVIDER_MODELS=true` to also list `<provider>/<model>` in `GET /v1/models` for every model that two or more providers serve. Off by default, so the listing names no provider. Requests with the prefix route either way.
 
+### Key groups and pinning one key
+
+A provider and a model name are not always the unit you think in. Two more model names address keys directly:
+
+- **`group:<name>`**: a key group you define, an ordered list of *(key, model)* members with its own routing strategy. Members may mix providers and models, for example `coding` = `claude-sonnet` on key A, then `gpt-4.1` on key B. The client sends only `model="group:coding"` and never has to name a provider or a model.
+- **`key:<key id or label>/<model>`**: exactly one key, by its id or its label (case-insensitive), for example `key:groq-main/llama-3.3-70b`. With no model (`key:groq-main`) the key's first model is used.
+
+Both fail over, but only inside their members: when every member is paused or fails, the client gets `pool_exhausted`, never an answer from a key it did not ask for. A member's model does not have to be in the key's model list. Groups with at least one usable key are listed by `GET /v1/models`, and the response `model` field shows the model that answered.
+
+Manage groups from the dashboard (Keys → Groups) or the API:
+
+```bash
+curl -X PUT http://localhost:8000/v1/operator/pool/groups/coding \
+  -H "Authorization: Bearer $OPERATOR_KEY" -H "Content-Type: application/json" \
+  -d '{"description": "best coder first", "strategy": "priority",
+       "members": [{"key_id": "KEY_A", "model": "claude-sonnet-4-5"},
+                   {"key_id": "KEY_B", "model": "gpt-4.1"}]}'
+curl http://localhost:8000/v1/operator/pool/groups -H "Authorization: Bearer $OPERATOR_KEY"
+curl -X DELETE http://localhost:8000/v1/operator/pool/groups/coding -H "Authorization: Bearer $OPERATOR_KEY"
+```
+
+Names use lowercase letters, digits, `-` and `_` (at most 64). Every member's key must exist when the group is saved; a member whose key is removed later is skipped and shown with `"missing": true`.
+
 ### Model sharing and master models
 
 Three runtime settings change which model serves a request. Change them on the dashboard **Configuration** page or with `PATCH /operator/v1/config`. All three apply from the next request.
@@ -343,12 +383,12 @@ Ask for the model `palimpsest/supermode` and the gateway picks the model for you
 
 The choice is quality first:
 
-1. Every model a non-suspended key serves is a contender, unless every key serving it has been turned off for Supermode in *Pool Keys*.
+1. Every model a non-suspended key serves is a contender, unless every key serving it has been turned off for Supermode on the *Keys* page.
 2. A model that cannot take this request is dropped: a context window too small for the prompt plus the reply (`max_tokens`, or 1024 when unset), no vision for a message with an image, no tool calling for a request with `tools`.
 3. The rest are ranked by quality, highest first. Equal quality goes to the model with more ready keys, then the most capacity left: an uncapped key first, then the most remaining daily cap.
 4. A model with no key ready now (all exhausted, cooling down or capped out) is skipped.
 
-A key can be marked **not** to be used in Supermode (the *Use in Supermode* box when adding or editing it, and the *Supermode* column in Pool Keys). Its models are still served when a client asks for one by name; the automatic pick just skips them. That is how to keep an expensive or experimental key as a manual fallback.
+A key can be marked **not** to be used in Supermode (the *Use in Supermode* box when adding or editing it, and the *Supermode* column on the Keys page). Its models are still served when a client asks for one by name; the automatic pick just skips them. That is how to keep an expensive or experimental key as a manual fallback.
 
 The first model serves the request. The whole request, every model it moves through included, stays within twice the provider timeout, so a chain of slow models cannot hold the session for minutes. If every key of it is spent during the request, or the model turns the request down (too long, images, tools, a parameter it does not take, an upstream "bad request"), the gateway ranks again and the best model not tried yet takes over, up to `PALIMPSEST_SUPERMODE_FALLBACK_MODELS` more. The ranking is read live, so keys this request just paused are already out: when a provider's keys run out of credits, the next model comes from a provider that still has some. The response `model` field and the `X-Palimpsest-Model` header name the model that answered.
 
@@ -429,7 +469,7 @@ Only metadata appears: account, key, provider and model names, status codes, tok
 
 ### Testing a key
 
-After adding a key, check that it answers: **Test** on its row in Pool Keys (or the API) sends one tiny real request through it, using the same endpoint and model mapping as live traffic, and reports the result.
+After adding a key, check that it answers: **Test** on its row on the Keys page (or the API) sends one tiny real request through it, using the same endpoint and model mapping as live traffic, and reports the result.
 
 ```bash
 curl -X POST http://localhost:8000/v1/operator/pool/keys/KEY_ID/test   -H "Authorization: Bearer $OPERATOR_KEY"   -H "Content-Type: application/json"   -d '{"model": "gpt-4o-mini"}'   # optional: defaults to the key's first model
@@ -471,12 +511,34 @@ The pool treats every key the same way. What changes behaviour is the cap you se
 
 ### Order of selection
 
-A [master model](#model-sharing-and-master-models), if one is set, replaces the requested model first. Then the candidates are the `active` keys that serve the model string (their own list, or the provider's combined list with `share_models_by_provider`) and are not cooling for that model. They are ordered:
+A [master model](#model-sharing-and-master-models), if one is set, replaces the requested model first. Then the candidates are the `active` keys that serve the model string (their own list, or the provider's combined list with `share_models_by_provider`) and are not cooling for that model. A key whose cap is used up is skipped until its window resets.
 
-1. Capped keys with requests left, most left first. A key whose cap is used up is skipped until its window resets.
-2. Uncapped keys.
+1. **Priority levels.** Every key has a `priority` (0–1000, default 100). All keys of the lowest number are tried before any key of the next, so a level is a fallback tier: free keys at `10`, paid keys at `50`.
+2. **The routing strategy inside a level** (see below).
+3. Keys that already sent their learned requests-per-minute go last, whatever the strategy.
 
-Inside each group, keys of the provider that served earlier turns of the session come first, then key id order. Selection only reads state; failover changes it.
+Selection only reads state; failover changes it.
+
+### Routing strategies
+
+Set `routing_strategy` for the whole gateway, and `model_routing_strategies` to override it for one model (dashboard: Configuration). Groups carry their own.
+
+| Strategy | Inside one priority level |
+| :--- | :--- |
+| `priority` (default) | The historical order: capped keys with the most requests left first, then uncapped keys by key id. Fills one key before using the next. After a failed attempt, the same provider's other keys come first. |
+| `round_robin` | Each request starts on the next key, so every key takes its turn. Retries inside one request continue down the list; they do not skip keys. Counted per gateway instance. |
+| `least_used` | The key that sent the fewest requests in the last minute first. |
+| `weighted` | A random order where a key comes first with a chance proportional to its `weight` (1–100, default 1). |
+
+Set `priority` and `weight` when adding or editing a key (dashboard, or `POST`/`PATCH /v1/operator/pool/keys` with `"priority": 10, "weight": 3`).
+
+### A failing key backs off
+
+The first transient failure of a key/model (5xx, timeout, 429) rests it for the provider's retry hint, else `cooldown_seconds`. Each further failure in a row doubles the rest (60 s, 2 min, 4 min, ...) up to `failure_backoff_max_seconds`, so a key that keeps failing is tried less and less often instead of every minute. Its first success, a passing **Test**, **Clear pause** or **Resume** resets the count. The dashboard shows the count as `failure_streak` on the key.
+
+A connection failure (DNS, connection refused) on a hosted provider is most likely the gateway's own network, so nothing is paused. On a key with its own `base_url`, that server is down: after `PALIMPSEST_CONNECT_FAILURE_THRESHOLD` failures in a row the whole key rests with the same back-off, and the circuit breaker counts it for that server only, not for every key of the provider.
+
+Keys the gateway suspended after a 401/403 are re-tested every `auto_resume_interval_seconds` and resumed (audited as `pool_key.auto_resume`) when the provider accepts them again.
 
 ### Recommended setups
 
@@ -550,7 +612,7 @@ To give a replacement provider more context, raise `PALIMPSEST_VERBATIM_TURNS_N`
 
 Two guards run before every upstream call. Neither spends a retry: a skipped provider just means the next suitable key is tried, and when nothing is left the usual `503 pool_exhausted` applies.
 
-**Circuit breaker.** Provider-wide trouble (a 5xx, a timeout, an unreachable endpoint) is counted per provider. When `PALIMPSEST_BREAKER_FAIL_THRESHOLD` of them land within `PALIMPSEST_BREAKER_WINDOW_SECONDS`, the provider opens and every request skips it for `PALIMPSEST_BREAKER_OPEN_SECONDS`. Then it is half open: exactly one request is let through, and its result closes the breaker or opens it again. A refusal tied to one key (401, 403, 429) is a key problem and never counts. State is kept in Redis, so every gateway process sees the same breaker. If Redis cannot be read, the breaker fails open (the call goes through) and writes a `breaker_fail_open` audit entry, so the outage stays visible.
+**Circuit breaker.** Provider-wide trouble (a 5xx, a timeout, an unreachable endpoint) is counted per provider, or per server for keys that bring their own `base_url`. When `PALIMPSEST_BREAKER_FAIL_THRESHOLD` of them land within `PALIMPSEST_BREAKER_WINDOW_SECONDS`, the provider opens and every request skips it for `PALIMPSEST_BREAKER_OPEN_SECONDS`. Then it is half open: exactly one request is let through, and its result closes the breaker or opens it again. A refusal tied to one key (401, 403, 429) is a key problem and never counts. State is kept in Redis, so every gateway process sees the same breaker. If Redis cannot be read, the breaker fails open (the call goes through) and writes a `breaker_fail_open` audit entry, so the outage stays visible.
 
 **Concurrency gate.** At most `PALIMPSEST_PROVIDER_MAX_CONCURRENT` attempts are in flight per provider across the whole gateway. An attempt over the cap skips that provider instead of waiting. A slot is held for the attempt and the wait for the first byte, not for a whole stream, and a slot leaked by a crashed request expires by itself after twice the provider timeout.
 
@@ -656,9 +718,8 @@ The key is kept in `sessionStorage` for that tab only. **Sign out** (top right) 
 | Section | What it does | API it uses |
 |---|---|---|
 | **Overview** | Headline numbers for a period against the previous one: requests, errors, tokens, active users, pool state, derived cost, firing alerts. | `/operator/v1/overview` |
-| **Pool Keys** | List provider keys with label, state, Supermode eligibility, request cap, token cap, next reset and last modifier. Filter, sort, add, edit, suspend, resume or remove. Browse a provider's model list when adding or editing a key; the models a key serves show as removable chips, with *Select shown*, *Unselect shown* and *Remove all*. Key material is never shown after creation. | `/v1/operator/pool/keys` |
-| **Utilization & Failover** | A strip showing whether the master model, the per-provider masters and model sharing are ON; per-key spend, remaining quota, why a key is paused, and the rate-limit headroom the provider itself reported on the key's last request; an *Unavailable models* list with a *Clear pause* action; and the recent failover log, capped by size and age. | `/v1/operator/pool/utilization`, `/v1/operator/pool/unavailable-models`, `/v1/operator/pool/failover-events` |
-| **Users** | List and manage accounts: disable, enable, delete, override a daily cap, see one user's trend, models and recent requests. | `/operator/v1/accounts` |
+| **Keys** | Every provider key on one table: provider, models, status (why a key or model is paused and a live countdown to when it is back), priority, weight, requests and tokens this period against their caps, the provider's own rate-limit headroom, and when the counters renew. Filter, sort, group, add, suspend, resume, test or remove. Tabs: *Paused models* (with *Clear pause*), *Failover events*, and *Groups* (create, edit, reorder and delete key groups, with the `group:<name>` model string to copy). A strip shows whether the master models, model sharing and the routing strategy are on. Click a key for its drawer (below). The old `#/pool-keys` and `#/utilization-failover` addresses open this page. | `/v1/operator/pool/keys`, `/v1/operator/pool/utilization`, `/v1/operator/pool/failover-events`, `/v1/operator/pool/groups` |
+| **Users** | List and manage accounts: disable, enable, delete. Click a user for their drawer (below). | `/operator/v1/accounts` |
 | **Usage** | Tokens by account, provider and model. | `/operator/v1/usage` |
 | **Sessions** | A user's sessions, metadata only. | `/operator/v1/accounts/{id}/sessions` |
 | **Requests** | Recent requests, metadata only. | `/operator/v1/requests` |
@@ -667,9 +728,20 @@ The key is kept in `sessionStorage` for that tab only. **Sign out** (top right) 
 | **Alerts** | Alerts firing now, thresholds and the webhook. | `/operator/v1/alerts*` |
 | **Audit & Export** | Operator actions, and CSV export of usage, requests and audit. | `/operator/v1/audit`, `/operator/v1/export/*` |
 | **System** | Version, uptime, Redis health and memory, retention settings. | `/operator/v1/system` |
-| **Configuration** | Edit runtime-tunable settings, including the master model and the per-provider master models, chosen from dropdowns of the models your keys serve. Credentials and the master key are deliberately not editable. | `/operator/v1/config` |
+| **Configuration** | Edit runtime-tunable settings, including the master model and the per-provider master models, chosen from dropdowns of the models your keys serve, and *Key routing*: the routing strategy, per-model strategy overrides, the longest failure backoff and auto-resume of suspended keys. Credentials and the master key are deliberately not editable. | `/operator/v1/config` |
 
 Everything the dashboard does is also available through the Operator API, so it can be scripted with curl.
+
+### Key and user drawers
+
+A key or a user named anywhere (Keys, Live Flow, Requests, failover events, Performance, Audit) is a link: it opens a side drawer over the page you are on, so you can look and act without losing your place. **Escape** or the close button shuts it. On the Keys and Users pages the address follows it (`#/keys/<id>`, `#/users/<id>`), so the link can be shared.
+
+- **Key drawer**: *Status* (state and why, a ticking countdown to when it is back, consecutive failures per model, paused models with *Clear*, usage against its caps, renewal, provider limits, the groups it belongs to and the `key:<id>/<model>` strings that pin it), *Settings* (the full edit form, including priority and weight), *Errors* (its failover events and recent calls where it failed) and *Performance* (its reliability and daily requests). *Provider limits* only reads what the provider reports; *Sync now* in that dialog is the explicit step that copies the provider's cap and used count onto the key.
+- **User drawer**: status, 30-day numbers, today's cap and an override for today, models used, API keys, sessions and recent requests; enable, disable or delete.
+
+### Staying current
+
+Pages refresh themselves; the *Refresh* button is only for "now". Every few seconds the dashboard asks the gateway what operators changed (`GET /operator/v1/changes`, fed by the audit log), and a page that shows what changed reloads at once, whether the change came from another operator or another tab. Changes the gateway makes by itself, such as a key cooling down, are picked up by a slow timer (15 s on Keys, Overview, Alerts, Sessions and Requests). The line under a page title says when it was last updated. Nothing refreshes while a dialog is open, while a form has unsaved edits (*auto-refresh paused while you edit*), or while the tab is hidden; filters, paging, folded groups and the scroll position are kept. Countdowns tick every second.
 
 ### If it does not load
 

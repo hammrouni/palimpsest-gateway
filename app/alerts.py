@@ -152,9 +152,18 @@ async def deliver(redis: Any, alerts: list[dict[str, Any]], rules: AlertRules) -
         "alerts": fresh,
         "text": "\n".join(f"[{a['severity']}] {a['title']}: {a['detail']}" for a in fresh),
     }
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(rules.webhook_url, json=payload)
-        response.raise_for_status()
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(rules.webhook_url, json=payload)
+            response.raise_for_status()
+    except Exception:
+        # The markers were claimed before the POST (so two instances never both
+        # send); an undelivered alert must not stay muted for RESEND_SECONDS.
+        try:
+            await redis.delete(*(_SENT.format(id=a["id"]) for a in fresh))
+        except Exception:
+            logger.warning("could not clear alert markers after a failed delivery", exc_info=True)
+        raise
     return len(fresh)
 
 

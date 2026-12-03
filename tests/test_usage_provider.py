@@ -91,6 +91,5 @@ async def test_dashboard_bundle_offers_grouping_on_each_page(client):
         "const REQUEST_GROUPS",
         "const KEY_GROUPS",
         "labelled('Group by', groupSelect)",
-        "labelled('Group keys', groupBy)",
     ):
         assert needle in js, needle

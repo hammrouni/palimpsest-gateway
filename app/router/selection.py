@@ -6,6 +6,9 @@ settlement.
 
 Also reads observed rate-limit headers from Redis to skip keys that are
 quota-exhausted until their reset time.
+
+Which keys may serve is decided here; the order they are tried in comes from
+the routing strategy (``app.router.strategy``).
 """
 from __future__ import annotations
 
@@ -14,20 +17,45 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from app.pool.limits import get_observed_many, quota_blocked_until
-from app.pool.models import KeyRecord, KeyState, Provider, window_bounds
+from app.pool.models import (
+    DEFAULT_PRIORITY,
+    DEFAULT_WEIGHT,
+    KeyRecord,
+    KeyState,
+    Provider,
+    window_bounds,
+)
 from app.pool.registry import PoolRegistry
-from app.router.learning import keys_at_learned_limit
+from app.router.groups import ExplicitTarget
+from app.router.learning import key_load
+from app.router.strategy import next_rotation, order, peek_rotation, strategy_for
 
 _USED_COUNTER_PREFIX = "pgw:pool:key"
 
 
 @dataclass(frozen=True)
 class Candidate:
-    """One selectable key and its remaining daily cap (``None`` = uncapped)."""
+    """One selectable key and its remaining daily cap (``None`` = uncapped).
+
+    ``model`` is set only for group and key-pin members, whose model can differ
+    from key to key; otherwise the request's model is used.
+    """
 
     key_id: str
     provider: Provider
     remaining_cap: int | None
+    priority: int = DEFAULT_PRIORITY
+    weight: int = DEFAULT_WEIGHT
+    model: str | None = None
+
+    @property
+    def ident(self) -> str:
+        """What a failed attempt excludes: the key, or the key+model of a member."""
+        return self.key_id if self.model is None else member_ident(self.key_id, self.model)
+
+
+def member_ident(key_id: str, model: str) -> str:
+    return f"{key_id}\x1f{model}"
 
 
 class NoCandidateError(Exception):
@@ -97,39 +125,33 @@ async def _quota_blocked_by_id(registry: PoolRegistry, records: list[KeyRecord])
     return {key_id: quota_blocked_until(obs, now) is not None for key_id, obs in observed.items()}
 
 
-def _capped_key(c: Candidate) -> tuple:
-    return (-c.remaining_cap, c.key_id)
-
-
-def _uncapped_key(c: Candidate, preferred_provider: Provider | None) -> tuple:
-    preferred_first = 0 if c.provider == preferred_provider else 1
-    return (preferred_first, c.key_id)
+def _base_key(c: Candidate, preferred_provider: Provider | None) -> tuple:
+    """The historical order: preferred capped, other capped (most left first), uncapped."""
+    preferred = 0 if c.provider == preferred_provider else 1
+    if c.remaining_cap is not None:
+        return (preferred, -c.remaining_cap, 0, c.key_id)
+    return (2, 0, preferred, c.key_id)
 
 
 def _order_candidates(
-    capped: list[Candidate],
-    uncapped: list[Candidate],
+    candidates: list[Candidate],
     preferred_provider: Provider | None,
     full: set[str],
+    *,
+    strategy: str = "priority",
+    rotation: int = 0,
+    sent: dict[str, int] | None = None,
 ) -> list[Candidate]:
-    """Capped keys by headroom, then uncapped; keys at their learned limit last."""
-    if preferred_provider is not None:
-        tier1 = sorted(
-            (c for c in capped if c.provider == preferred_provider), key=_capped_key
-        )
-        tier2 = sorted(
-            (c for c in capped if c.provider != preferred_provider), key=_capped_key
-        )
-    else:
-        tier1 = []
-        tier2 = sorted(capped, key=_capped_key)
-    tier3 = sorted(uncapped, key=lambda c: _uncapped_key(c, preferred_provider))
-    ordered = [*tier1, *tier2, *tier3]
-    if not full:
-        return ordered
-    return [c for c in ordered if c.key_id not in full] + [
-        c for c in ordered if c.key_id in full
-    ]
+    """Priority levels, then the strategy inside each; keys at their learned limit last."""
+    return order(
+        candidates,
+        strategy,
+        base_key=lambda c: _base_key(c, preferred_provider),
+        rotation=rotation,
+        sent_last_minute=sent,
+        full=full,
+        preferred=(lambda c: c.provider == preferred_provider) if preferred_provider else None,
+    )
 
 
 async def candidates_for_targets(
@@ -139,6 +161,7 @@ async def candidates_for_targets(
     excluded: frozenset[str] = frozenset(),
     preferred_provider: Provider | None = None,
     allowed_keys: frozenset[str] | None = None,
+    rotate: bool = False,
 ) -> dict[str, list[Candidate]]:
     """The candidate list of several ``(model, provider)`` targets, in one set of reads.
 
@@ -152,6 +175,9 @@ async def candidates_for_targets(
     limits the keys considered without changing what a shared model list means:
     supermode passes the keys it may use, but the model list still comes from
     the whole pool.
+
+    ``rotate`` advances the round-robin offset of each target: only the first
+    selection of a request does, so retries and capacity checks do not skip keys.
     """
     serving = registry.serving_models(records)
     eligible: dict[str, list[KeyRecord]] = {}
@@ -184,24 +210,91 @@ async def candidates_for_targets(
     unique_universe = list({record.id: record for record in universe}.values())
     remaining_by_id = await _remaining_by_id(registry, unique_universe)
     quota_blocked = await _quota_blocked_by_id(registry, unique_universe)
-    full = await keys_at_learned_limit(registry.redis, sorted(seen))
+    full, sent = await key_load(registry.redis, sorted(seen))
 
     out: dict[str, list[Candidate]] = {}
-    for name in targets:
-        capped: list[Candidate] = []
-        uncapped: list[Candidate] = []
+    for name, (model, provider) in targets.items():
+        candidates: list[Candidate] = []
         for record in open_records[name]:
             if quota_blocked.get(record.id, False):
                 continue
             remaining = remaining_by_id[record.id]
             if remaining == 0:
                 continue
-            candidate = Candidate(
-                key_id=record.id, provider=record.provider, remaining_cap=remaining
-            )
-            (uncapped if remaining is None else capped).append(candidate)
-        out[name] = _order_candidates(capped, uncapped, preferred_provider, full)
+            candidates.append(Candidate(
+                key_id=record.id, provider=record.provider, remaining_cap=remaining,
+                priority=record.priority, weight=record.weight,
+            ))
+        strategy = strategy_for(model)
+        rotation = 0
+        if strategy == "round_robin":
+            target = f"{provider.value if provider else '*'}|{model}"
+            rotation = next_rotation(target) if rotate else peek_rotation(target)
+        out[name] = _order_candidates(
+            candidates, preferred_provider, full,
+            strategy=strategy, rotation=rotation, sent=sent,
+        )
     return out
+
+
+async def member_candidates(
+    registry: PoolRegistry,
+    target: ExplicitTarget,
+    records: list[KeyRecord] | None = None,
+    excluded: frozenset[str] = frozenset(),
+    rotate: bool = False,
+) -> list[Candidate]:
+    """The usable members of a ``group:``/``key:`` target, in strategy order.
+
+    Members are explicit, so a member's model need not be in the key's list.
+    All members form one level: for ``priority`` the operator's member order is
+    the order; the other strategies share traffic across the members.
+    """
+    if not target.found or not target.members:
+        return []
+    records = records if records is not None else await registry.list()
+    by_id = {record.id: record for record in records}
+    members: list[tuple[int, KeyRecord, str]] = []
+    for index, (key_id, model) in enumerate(target.members):
+        record = by_id.get(key_id)
+        if record is None or record.state != KeyState.ACTIVE:
+            continue
+        if member_ident(key_id, model) in excluded:
+            continue
+        members.append((index, record, model))
+    if not members:
+        return []
+    paused = await registry.model_paused_many([(r.id, m) for _i, r, m in members])
+    members = [(i, r, m) for i, r, m in members if (r.id, m) not in paused]
+    unique = list({r.id: r for _i, r, _m in members}.values())
+    remaining_by_id = await _remaining_by_id(registry, unique)
+    quota_blocked = await _quota_blocked_by_id(registry, unique)
+    full, sent = await key_load(registry.redis, sorted(r.id for r in unique))
+
+    position: dict[str, int] = {}
+    candidates: list[Candidate] = []
+    for index, record, model in members:
+        if quota_blocked.get(record.id, False) or remaining_by_id[record.id] == 0:
+            continue
+        candidate = Candidate(
+            key_id=record.id, provider=record.provider,
+            remaining_cap=remaining_by_id[record.id],
+            priority=0, weight=record.weight, model=model,
+        )
+        position[candidate.ident] = index
+        candidates.append(candidate)
+    rotation = 0
+    if target.strategy == "round_robin":
+        name = f"{target.kind}:{target.name}"
+        rotation = next_rotation(name) if rotate else peek_rotation(name)
+    return order(
+        candidates,
+        target.strategy,
+        base_key=lambda c: (position[c.ident],),
+        rotation=rotation,
+        sent_last_minute=sent,
+        full=full,
+    )
 
 
 async def select_candidates(
@@ -211,13 +304,16 @@ async def select_candidates(
     preferred_provider: Provider | None = None,
     records: list[KeyRecord] | None = None,
     only_provider: Provider | None = None,
+    rotate: bool = False,
 ) -> list[Candidate]:
-    """The deterministic, ordered candidate list (never raises).
+    """The ordered candidate list (never raises).
 
     Routable keys for ``model`` minus ``excluded``, without keys whose cap is
-    used up, ordered: the preferred provider's capped keys, then other capped
-    keys (both by remaining desc, then key_id), then uncapped keys (preferred
-    provider first, then key_id).
+    used up, ordered by priority level and then by the routing strategy (see
+    ``app.router.strategy``). The default ``priority`` strategy puts the
+    preferred provider's capped keys first, then other capped keys (both by
+    remaining desc, then key_id), then uncapped keys (preferred provider first,
+    then key_id).
 
     Also excludes keys whose last observed rate limit is spent and has not reset yet.
     Keys that already sent their learned requests-per-minute this minute (see
@@ -230,6 +326,7 @@ async def select_candidates(
         records,
         excluded=excluded,
         preferred_provider=preferred_provider,
+        rotate=rotate,
     )
     return by_target[""]
 
@@ -240,10 +337,11 @@ async def select(
     excluded: frozenset[str] = frozenset(),
     preferred_provider: Provider | None = None,
     only_provider: Provider | None = None,
+    rotate: bool = False,
 ) -> Candidate | None:
     """The first candidate, or ``None`` when there is none (never raises)."""
     candidates = await select_candidates(
         registry, model, excluded=excluded, preferred_provider=preferred_provider,
-        only_provider=only_provider,
+        only_provider=only_provider, rotate=rotate,
     )
     return candidates[0] if candidates else None

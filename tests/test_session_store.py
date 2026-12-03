@@ -274,6 +274,7 @@ async def test_get_metadata_cleans_stale_index_entries(store):
     # get_metadata on a live session triggers best-effort cleanup once the
     # sweep interval has elapsed (create_or_claim already swept).
     await store.redis.delete("pgw:user:account1:sessions:swept")
+    store._sweep_gate().clear()  # and the in-process memory of it
     await store.get_metadata("account1", "live-session")
 
     assert members(await store.redis.zrange(index_key, 0, -1)) == {"live-session"}

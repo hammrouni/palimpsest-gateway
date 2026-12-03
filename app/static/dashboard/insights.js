@@ -395,15 +395,31 @@ function rangeSelect(state, reload) {
   return filters;
 }
 
-async function runLoad(state, message, work) {
-  state.panel.report(message, 'pending');
-  try {
-    await work();
-  } catch (err) {
-    if (!(err instanceof SignedOut)) {
-      state.panel.report(err.message, 'error');
-    }
+/* One load of a page: `fetch` gets the data, `draw` shows it. The latest load
+   wins, so a slow answer to an earlier range never lands over a newer one. A
+   failed load clears the page (its old numbers would sit under the new range's
+   label); a failed quiet refresh keeps what is shown and says so. */
+async function runLoad(state, message, fetch, draw, { quiet = false } = {}) {
+  state.gate = state.gate || latestOnly();
+  if (!quiet) {
+    state.panel.report(message, 'pending');
   }
+  let data;
+  try {
+    data = await state.gate(fetch);
+  } catch (err) {
+    if (ignorable(err)) {
+      return;
+    }
+    state.panel.report((quiet ? 'Refresh failed: ' : '') + err.message, 'error');
+    const body = state.body || state.table;
+    if (!quiet && body) {
+      body.replaceChildren(el('p', 'note', 'Nothing to show: the data could not be loaded.'));
+    }
+    return;
+  }
+  draw(data);
+  markUpdated();
 }
 
 async function downloadFile(path, filename) {
@@ -562,13 +578,13 @@ function drawOverview() {
       'Top users',
       dataTable(
         [
-          { label: 'User', cell: (row) => idCell(accountLabel(row.account_id), row.account_id) },
+          { label: 'User', cell: (row) => userLink(row.account_id, accountLabel(row.account_id)) },
           { label: 'Requests', cell: (row) => tokens(row.requests) },
           { label: 'Tokens', cell: (row) => tokens(row.tokens) },
           { label: 'Error rate', cell: (row) => fmtPct(row.error_rate) },
           {
             label: '',
-            cell: (row) => button('Details', 'ghost btn-sm', () => showUserDetail(row.account_id)),
+            cell: (row) => button('Details', 'ghost btn-sm', () => openUserDrawer(row.account_id)),
           },
         ],
         data.top_users,
@@ -579,13 +595,18 @@ function drawOverview() {
   overview.body.replaceChildren(...nodes);
 }
 
-async function loadOverview() {
-  await runLoad(overview, 'Loading overview…', async () => {
-    const [data] = await Promise.all([apiFetch(OVERVIEW_PATH + '?days=' + overview.days), loadAccountNames()]);
-    overview.data = data;
-    overview.panel.report('Compared with the ' + overview.days + ' day(s) before.', 'ok');
-    drawOverview();
-  });
+async function loadOverview({ quiet = false } = {}) {
+  await runLoad(
+    overview,
+    'Loading overview…',
+    () => Promise.all([apiFetch(OVERVIEW_PATH + '?days=' + overview.days), loadAccountNames()]),
+    ([data]) => {
+      overview.data = data;
+      overview.panel.report('Compared with the ' + overview.days + ' day(s) before.', 'ok');
+      drawOverview();
+    },
+    { quiet }
+  );
 }
 
 function renderOverview(view) {
@@ -595,9 +616,10 @@ function renderOverview(view) {
     title: 'Overview',
     status: overview.panel,
     actions: [refreshButton(() => loadOverview())],
-    tools: [rangeSelect(overview, loadOverview)],
+    tools: [rangeSelect(overview, () => loadOverview())],
     content: [overview.body],
   });
+  registerPage({ refresh: () => loadOverview({ quiet: true }), intervalMs: AUTO_REFRESH_MS, changes: ['pool_key', 'account', 'alerts', 'config'] });
   loadOverview();
 }
 
@@ -702,7 +724,7 @@ function drawPerformance() {
       'Pool keys: usage history and reliability',
       dataTable(
         [
-          { label: 'Key', cell: (row) => idCell(keyDisplay(row.key_id, utilByKey), row.key_id) },
+          { label: 'Key', cell: (row) => keyLink(row.key_id, keyDisplay(row.key_id, utilByKey)) },
           { label: 'Requests', cell: (row) => tokens(row.requests) },
           { label: 'Tokens', cell: (row) => tokens(row.prompt_tokens + row.completion_tokens) },
           { label: 'Failed tries', cell: (row) => tokens(row.failed_tries) },
@@ -746,19 +768,25 @@ function keyDisplay(keyId, utilByKey) {
   return shortId(keyId) + ' (removed)';
 }
 
-async function loadPerformance() {
-  await runLoad(performance_, 'Loading performance…', async () => {
-    const [stats, hourly, util] = await Promise.all([
-      apiFetch(STATS_PATH + '?days=' + performance_.days),
-      apiFetch(HOURLY_PATH + '?hours=336'),
-      apiFetch(UTILIZATION_VIEW_PATH),
-    ]);
-    performance_.stats = stats;
-    performance_.hourly = hourly;
-    performance_.util = util;
-    performance_.panel.report('Latency percentiles are estimated from fixed-width histogram buckets.', 'ok');
-    drawPerformance();
-  });
+async function loadPerformance({ quiet = false } = {}) {
+  await runLoad(
+    performance_,
+    'Loading performance…',
+    () =>
+      Promise.all([
+        apiFetch(STATS_PATH + '?days=' + performance_.days),
+        apiFetch(HOURLY_PATH + '?hours=336'),
+        apiFetch(UTILIZATION_VIEW_PATH),
+      ]),
+    ([stats, hourly, util]) => {
+      performance_.stats = stats;
+      performance_.hourly = hourly;
+      performance_.util = util;
+      performance_.panel.report('Latency percentiles are estimated from fixed-width histogram buckets.', 'ok');
+      drawPerformance();
+    },
+    { quiet }
+  );
 }
 
 function renderPerformance(view) {
@@ -768,9 +796,10 @@ function renderPerformance(view) {
     title: 'Performance',
     status: performance_.panel,
     actions: [refreshButton(() => loadPerformance())],
-    tools: [rangeSelect(performance_, loadPerformance)],
+    tools: [rangeSelect(performance_, () => loadPerformance())],
     content: [performance_.body],
   });
+  registerPage({ refresh: () => loadPerformance({ quiet: true }), intervalMs: AUTO_REFRESH_MS * 4 });
   loadPerformance();
 }
 
@@ -940,7 +969,7 @@ function drawCosts() {
       'By user',
       dataTable(
         [
-          { label: 'User', cell: (row) => idCell(accountLabel(row.account_id), row.account_id) },
+          { label: 'User', cell: (row) => userLink(row.account_id, accountLabel(row.account_id)) },
           { label: 'Requests', cell: (row) => tokens(row.requests) },
           { label: 'Tokens', cell: (row) => tokens(row.tokens) },
           { label: 'Cost', cell: (row) => money(row.cost) },
@@ -954,18 +983,24 @@ function drawCosts() {
   costs.body.replaceChildren(...nodes);
 }
 
-async function loadCosts() {
-  await runLoad(costs, 'Loading costs…', async () => {
-    const [data, pricing] = await Promise.all([
-      apiFetch(COSTS_PATH + '?days=' + costs.days),
-      apiFetch(PRICING_PATH),
-      loadAccountNames(),
-    ]);
-    costs.data = data;
-    costs.pricing = pricing;
-    costs.panel.report('Estimated from provider-reported tokens and the prices you set.', 'ok');
-    drawCosts();
-  });
+async function loadCosts({ quiet = false } = {}) {
+  await runLoad(
+    costs,
+    'Loading costs…',
+    () =>
+      Promise.all([
+        apiFetch(COSTS_PATH + '?days=' + costs.days),
+        apiFetch(PRICING_PATH),
+        loadAccountNames(),
+      ]),
+    ([data, pricing]) => {
+      costs.data = data;
+      costs.pricing = pricing;
+      costs.panel.report('Estimated from provider-reported tokens and the prices you set.', 'ok');
+      drawCosts();
+    },
+    { quiet }
+  );
 }
 
 function renderCosts(view) {
@@ -975,9 +1010,10 @@ function renderCosts(view) {
     title: 'Costs',
     status: costs.panel,
     actions: [button('Edit prices', 'primary', () => openPricing()), refreshButton(() => loadCosts())],
-    tools: [rangeSelect(costs, loadCosts)],
+    tools: [rangeSelect(costs, () => loadCosts())],
     content: [costs.body],
   });
+  registerPage({ refresh: () => loadCosts({ quiet: true }), intervalMs: AUTO_REFRESH_MS * 4, changes: ['pricing'] });
   loadCosts();
 }
 
@@ -1076,21 +1112,34 @@ function drawAlertRules(rules) {
   return form;
 }
 
+function drawActiveAlerts(active) {
+  alertsPage.panel.report(
+    active.data.length ? plural(active.data.length, 'alert') + ' firing.' : 'Nothing is firing.',
+    active.data.length ? 'error' : 'ok'
+  );
+  alertsPage.active.replaceChildren(
+    ...(active.data.length ? active.data.map(alertCard) : [el('p', 'note', 'All clear: no rule is firing right now.')])
+  );
+  alertBadge.count = active.data.length;
+  alertBadge.at = Date.now();
+  paintAlertBadge();
+}
+
 async function loadAlerts() {
-  await runLoad(alertsPage, 'Loading alerts…', async () => {
-    const [active, rules] = await Promise.all([apiFetch(ALERTS_PATH), apiFetch(ALERT_RULES_PATH)]);
-    alertsPage.panel.report(
-      active.data.length ? plural(active.data.length, 'alert') + ' firing.' : 'Nothing is firing.',
-      active.data.length ? 'error' : 'ok'
-    );
-    alertsPage.active.replaceChildren(
-      ...(active.data.length ? active.data.map(alertCard) : [el('p', 'note', 'All clear: no rule is firing right now.')])
-    );
-    alertsPage.rules.replaceChildren(drawAlertRules(rules));
-    alertBadge.count = active.data.length;
-    alertBadge.at = Date.now();
-    paintAlertBadge();
-  });
+  await runLoad(
+    alertsPage,
+    'Loading alerts…',
+    () => Promise.all([apiFetch(ALERTS_PATH), apiFetch(ALERT_RULES_PATH)]),
+    ([active, rules]) => {
+      drawActiveAlerts(active);
+      alertsPage.rules.replaceChildren(drawAlertRules(rules));
+    }
+  );
+}
+
+/* The auto-refresh redraws what is firing, never the rules form being edited. */
+async function refreshActiveAlerts() {
+  await runLoad(alertsPage, '', () => apiFetch(ALERTS_PATH), drawActiveAlerts, { quiet: true });
 }
 
 function renderAlerts(view) {
@@ -1103,6 +1152,7 @@ function renderAlerts(view) {
     actions: [refreshButton(() => loadAlerts())],
     content: [panelSection('Firing now', alertsPage.active), panelSection('Rules and webhook', alertsPage.rules)],
   });
+  registerPage({ refresh: refreshActiveAlerts, intervalMs: AUTO_REFRESH_MS, changes: ['alerts', 'pool_key', 'config'] });
   loadAlerts();
 }
 
@@ -1137,7 +1187,7 @@ async function refreshAlertBadge() {
 
 // -- Audit & export --------------------------------------------------------------
 
-const auditPage = { panel: null, table: null, days: '30', action: '', pager: null };
+const auditPage = { panel: null, table: null, days: '30', action: '', pager: null, data: [] };
 
 const AUDIT_FILTERS = [
   ['', 'All actions'],
@@ -1158,28 +1208,56 @@ function describeDetail(detail) {
     .join(' · ');
 }
 
-async function loadAudit() {
+/* A key or user an audit entry names opens its drawer; anything else is plain text. */
+function auditTarget(row) {
+  if (!row.target) {
+    return null;
+  }
+  const action = String(row.action || '');
+  if (action.startsWith('pool_key.')) {
+    const record = poolKeys.records.find((entry) => entry.id === row.target);
+    return keyLink(row.target, record ? keyName(record) : shortId(row.target));
+  }
+  if (action.startsWith('account.')) {
+    return userLink(row.target, accountNames[row.target] || shortId(row.target));
+  }
+  return idCell(accountNames[row.target] || shortId(row.target), row.target);
+}
+
+function drawAudit() {
+  auditPage.table.replaceChildren(
+    dataTable(
+      [
+        { label: 'When', cell: (row) => formatDate(row.ts) },
+        { label: 'Operator', cell: (row) => idCell(shortId(row.operator_id), row.operator_id) },
+        { label: 'Action', cell: (row) => row.action },
+        { label: 'Target', cell: auditTarget },
+        { label: 'Detail', cell: (row) => describeDetail(row.detail) },
+      ],
+      auditPage.data,
+      'Nothing recorded yet. Changes made from now on appear here.',
+      null,
+      { pager: auditPage.pager, noun: 'action', redraw: drawAudit }
+    )
+  );
+}
+
+async function loadAudit({ quiet = false } = {}) {
   auditPage.pager = auditPage.pager || newPager();
-  await runLoad(auditPage, 'Loading audit log…', async () => {
-    const query = '?limit=1000' + (auditPage.action ? '&action=' + encodeURIComponent(auditPage.action) : '');
-    const [body] = await Promise.all([apiFetch(AUDIT_PATH + query), loadAccountNames()]);
-    auditPage.panel.report(plural(body.data.length, 'action') + ' recorded. Key material is never logged.', 'ok');
-    auditPage.table.replaceChildren(
-      dataTable(
-        [
-          { label: 'When', cell: (row) => formatDate(row.ts) },
-          { label: 'Operator', cell: (row) => idCell(shortId(row.operator_id), row.operator_id) },
-          { label: 'Action', cell: (row) => row.action },
-          { label: 'Target', cell: (row) => (row.target ? idCell(accountNames[row.target] || shortId(row.target), row.target) : null) },
-          { label: 'Detail', cell: (row) => describeDetail(row.detail) },
-        ],
-        body.data,
-        'Nothing recorded yet. Changes made from now on appear here.',
-        null,
-        { pager: auditPage.pager, noun: 'action', redraw: loadAudit }
-      )
-    );
-  });
+  await runLoad(
+    auditPage,
+    'Loading audit log…',
+    () => {
+      const query = '?limit=1000' + (auditPage.action ? '&action=' + encodeURIComponent(auditPage.action) : '');
+      return Promise.all([apiFetch(AUDIT_PATH + query), loadAccountNames()]);
+    },
+    ([body]) => {
+      auditPage.data = body.data;
+      auditPage.panel.report(plural(body.data.length, 'action') + ' recorded. Key material is never logged.', 'ok');
+      drawAudit();
+    },
+    { quiet }
+  );
 }
 
 function renderAudit(view) {
@@ -1188,6 +1266,7 @@ function renderAudit(view) {
   const filter = pairSelect(AUDIT_FILTERS, auditPage.action);
   filter.addEventListener('change', () => {
     auditPage.action = filter.value;
+    auditPage.pager.page = 1;
     loadAudit();
   });
   const range = pairSelect(RANGE_OPTIONS.slice(1), auditPage.days);
@@ -1215,6 +1294,8 @@ function renderAudit(view) {
     tools: [filters],
     content: [panelSection('Export data', exports), panelSection('Operator audit log', auditPage.table)],
   });
+  /* No timer: the log changes only when someone acts, and the change feed says when. */
+  registerPage({ refresh: () => loadAudit({ quiet: true }), changes: ['*'] });
   loadAudit();
 }
 
@@ -1270,12 +1351,17 @@ function drawSystem(data) {
   );
 }
 
-async function loadSystem() {
-  await runLoad(systemPage, 'Loading system status…', async () => {
-    const data = await apiFetch(SYSTEM_PATH);
-    systemPage.panel.report(data.redis.reachable ? 'Healthy.' : 'Redis did not answer a ping.', data.redis.reachable ? 'ok' : 'error');
-    drawSystem(data);
-  });
+async function loadSystem({ quiet = false } = {}) {
+  await runLoad(
+    systemPage,
+    'Loading system status…',
+    () => apiFetch(SYSTEM_PATH),
+    (data) => {
+      systemPage.panel.report(data.redis.reachable ? 'Healthy.' : 'Redis did not answer a ping.', data.redis.reachable ? 'ok' : 'error');
+      drawSystem(data);
+    },
+    { quiet }
+  );
 }
 
 function renderSystem(view) {
@@ -1287,82 +1373,13 @@ function renderSystem(view) {
     actions: [refreshButton(() => loadSystem())],
     content: [systemPage.body],
   });
+  registerPage({ refresh: () => loadSystem({ quiet: true }), intervalMs: AUTO_REFRESH_MS * 2 });
   loadSystem();
 }
 
 // -- Per-user detail -------------------------------------------------------------
 
-async function showUserDetail(accountId) {
-  const handle = openModal({
-    title: 'User details',
-    wide: true,
-    cancelLabel: 'Close',
-    content: el('p', 'note', 'Loading…'),
-  });
-  try {
-    const [data] = await Promise.all([apiFetch('/operator/v1/accounts/' + encodeURIComponent(accountId) + '/stats?days=30'), loadAccountNames()]);
-    const t = data.totals;
-    const errors = t.errors_4xx + t.errors_5xx;
-    const summary = el('div', 'summary overview-summary');
-    summary.append(
-      kpiCard('Requests (30d)', fmtCompact(t.requests), data.display_name || shortId(data.account_id)),
-      kpiCard('Tokens (30d)', fmtCompact(t.prompt_tokens + t.completion_tokens), plural(data.models.length, 'model')),
-      kpiCard(
-        'Error rate',
-        handledOf(t) ? fmtPct(errors / handledOf(t)) : '—',
-        NUMBER_FORMAT.format(errors) + ' failed · ' + NUMBER_FORMAT.format(t.throttled || 0) + ' throttled'
-      ),
-      kpiCard('Latency p95', fmtMs(t.p95_ms || null), ''),
-      kpiCard('Est. cost (30d)', data.cost.total ? fmtMoney(data.cost.total, data.cost.currency) : '—', data.cost.unpriced_tokens ? 'some models unpriced' : ''),
-      kpiCard('Sessions / keys', data.session_count + ' / ' + data.key_count, 'last used ' + (data.last_used_at ? formatDate(data.last_used_at) : 'never'))
-    );
-    const cap = data.cap;
-    const capNode = cap.daily_cap
-      ? [el('span', null, 'Daily cap today: ' + cap.used_today + ' of ' + NUMBER_FORMAT.format(cap.daily_cap) + ' (' + cap.pct + '%) — default cap; a per-user override is not reflected'), meter(Math.min(100, cap.pct))]
-      : [el('span', 'note', 'No default daily cap is configured. Today: ' + cap.used_today + ' request(s).')];
-    const capBox = el('div', 'pool-strip');
-    capBox.append(...capNode);
-    handle.body.replaceChildren(
-      el('p', 'note', 'Status: ' + data.status + ' · created ' + formatDate(data.created_at)),
-      summary,
-      capBox,
-      panelSection(
-        'Requests per day',
-        trafficCharts(
-          data.daily.map((day) => day.day.slice(5)),
-          data.daily
-        )
-      ),
-      panelSection(
-        'Models used',
-        dataTable(
-          [
-            { label: 'Provider', cell: (row) => providerName(row.provider) },
-            { label: 'Model', cell: (row) => row.model },
-            { label: 'Requests', cell: (row) => tokens(row.requests) },
-            { label: 'Tokens', cell: (row) => tokens(row.total_tokens) },
-          ],
-          data.models,
-          'No usage in the last 30 days.'
-        )
-      ),
-      panelSection(
-        'Recent requests',
-        dataTable(
-          [
-            { label: 'Time', cell: (row) => formatDate(row.timestamp) },
-            { label: 'Model', cell: (row) => row.model },
-            { label: 'Outcome', cell: (row) => outcomeBadge(row.outcome) },
-            { label: 'Latency', cell: (row) => fmtMs(row.latency_ms) },
-          ],
-          data.recent,
-          'No recent requests.'
-        )
-      )
-    );
-  } catch (err) {
-    if (!(err instanceof SignedOut)) {
-      handle.status.report(err.message, 'error');
-    }
-  }
+/* Kept for callers elsewhere: a user's details are in their drawer now. */
+function showUserDetail(accountId) {
+  openUserDrawer(accountId);
 }
