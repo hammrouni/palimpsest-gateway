@@ -216,7 +216,7 @@ async def test_stored_overrides_round_trip_their_types(
         ("user_daily_cap", 0),
         ("cooldown_seconds", 0),
         ("failover_event_log_size", 0),
-        ("request_log_ttl_hours", 0),
+        ("request_log_ttl_hours", -1),
     ],
 )
 @pytest.mark.asyncio

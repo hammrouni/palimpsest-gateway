@@ -237,8 +237,10 @@ class Settings(BaseSettings):
     # 0 (no failover) is env-only; the runtime PATCH requires >= 1.
     retry_budget: int = Field(default=3, ge=0, le=20)
 
-    # Lifetime of the per-request settlement event.
-    request_log_ttl_hours: int = Field(default=24, ge=1)
+    # Hours the per-request settlement record (``pgw:ops:request:<id>``) is kept
+    # in Redis for troubleshooting with redis-cli. No dashboard page reads it, and
+    # it costs one Redis key per request while it lives. 0 = not written at all.
+    request_log_ttl_hours: int = Field(default=1, ge=0, le=8760)
 
     # Throttle new requests when capped pool capacity falls to this. 0 = off.
     pool_low_water_mark: int = Field(default=0, ge=0)
@@ -349,7 +351,7 @@ class ConfigPatch(BaseModel):
     cooldown_seconds: int | None = Field(default=None, ge=1)
     failover_max_wait_seconds: int | None = Field(default=None, ge=0, le=30)
     failover_event_log_size: int | None = Field(default=None, ge=1, le=1_000_000)
-    request_log_ttl_hours: int | None = Field(default=None, ge=1, le=8760)
+    request_log_ttl_hours: int | None = Field(default=None, ge=0, le=8760)
     share_models_by_provider: bool | None = None
     master_model: str | None = Field(default=None, max_length=200)
 

@@ -221,7 +221,7 @@ The bootstrap key is only seeded while no *active* operator key exists. It is a 
 | :--- | :--- | :--- |
 | `PALIMPSEST_USER_DAILY_CAP` | *(none)* | Per-user daily request cap. Unset = no per-user cap; the pool layer still applies. |
 | `PALIMPSEST_POOL_LOW_WATER_MARK` | `0` | Throttle admission when fewer than this many keys are usable. `0` disables the check. |
-| `PALIMPSEST_REQUEST_LOG_TTL_HOURS` | `24` | Lifetime of a settlement record. Minimum 1, maximum 8760. |
+| `PALIMPSEST_REQUEST_LOG_TTL_HOURS` | `1` | Hours each request's settlement record (`pgw:ops:request:<id>`: key, outcome, tokens) is kept in Redis for troubleshooting with `redis-cli`. No dashboard page reads it, and every request adds one Redis key while it lives (at 100 requests/s, 1 h is about 360,000 keys). `0` does not write it; at most 8760. The Requests page (`USAGE_RECENT_MAX`) and call history (`CALLS_RETENTION_DAYS`) are kept separately. |
 | `PALIMPSEST_SETTLE_ID_TTL_SECONDS` | `300` | Settlement idempotency marker TTL. Must exceed the longest plausible request (`PROVIDER_TIMEOUT × RETRY_BUDGET`) so a long streaming settlement is never mistaken for a duplicate. |
 | `PALIMPSEST_FAILOVER_EVENT_LOG_SIZE` | `1000` | Bound on the failover-events mirror list. Minimum 1, maximum 1000000. |
 | `PALIMPSEST_FAILOVER_EVENT_RETENTION_HOURS` | `168` | Failover events older than this are pruned and no longer served. Together with the size bound, this keeps the list's read cost from growing with the age of the instance. |
@@ -240,7 +240,7 @@ The settings marked *tunable* below can be changed without a restart, via `PATCH
 | `cooldown_seconds` | ≥ 1 |
 | `failover_max_wait_seconds` | 0–30 |
 | `failover_event_log_size` | 1–1000000 |
-| `request_log_ttl_hours` | 1–8760 |
+| `request_log_ttl_hours` | 0–8760 (0 = no per-request record) |
 | `share_models_by_provider` | boolean; see [Model sharing and master models](#model-sharing-and-master-models) |
 | `master_model` | a model some key serves, or `null` to turn it off |
 | `provider_master_models` | `{"<provider>": "<model>"}`, each model served by that provider's keys; a blank model removes that provider's master |

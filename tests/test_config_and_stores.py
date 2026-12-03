@@ -114,7 +114,7 @@ async def test_a_failed_persist_leaves_the_running_settings_untouched(
         {"failover_event_log_size": 1_000_001},
         {"failover_event_log_size": 0},
         {"request_log_ttl_hours": 8761},
-        {"request_log_ttl_hours": 0},
+        {"request_log_ttl_hours": -1},
         {"verbatim_turns_n": "many"},
         {"retry_budget": "many"},
     ],
