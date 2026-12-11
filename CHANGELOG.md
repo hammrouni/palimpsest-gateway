@@ -12,9 +12,72 @@ drift. The running version is shown in the dashboard's **System** section and in
 
 ## [Unreleased]
 
-### Added
+## [1.5.0] - 2026-12-11
 
-- Dashboard **Models** page and `GET /v1/operator/pool/models`: every model name clients can call, with providers, active keys, status and provider-pinned names.
+### Added
+- **Key routing strategies.** Keys that serve the same model can now share traffic by
+  `priority` (the default, same behaviour as before), `round_robin`, `least_used` or
+  `weighted`. Set `PALIMPSEST_ROUTING_STRATEGY` globally and `model_routing_strategies`
+  per model name; both are runtime-tunable from the dashboard. Each key carries a
+  **priority** (fallback level) and a **weight**.
+- **Key groups and key pins.** `group:<name>` sends a request only to the keys in that
+  group and fails over inside it; `key:<id-or-label>/<model>` pins a request to one key.
+  Groups are managed from the dashboard and listed in `GET /v1/models`.
+- **Failure backoff.** A key/model that keeps failing rests `cooldown x 2^(failures-1)`
+  up to `PALIMPSEST_FAILURE_BACKOFF_MAX_SECONDS` (default 300) instead of returning after
+  every cooldown; the streak resets on a success, a clear or a resume. A 5xx carrying
+  Retry-After always rests for the provider's hint. `failure_streak` is returned by
+  `GET` of a single pool key.
+- Self-hosted keys (own `base_url`) that cannot be reached are paused after
+  `PALIMPSEST_CONNECT_FAILURE_THRESHOLD` (default 2) consecutive connect failures, and
+  the circuit breaker is scoped per server for them.
+- Keys the gateway suspended after a 401/403 are re-tested in the background and resumed
+  when the provider accepts them (`PALIMPSEST_AUTO_RESUME_SUSPENDED`, default on;
+  `PALIMPSEST_AUTO_RESUME_INTERVAL_SECONDS`, default 300).
+- `PALIMPSEST_STREAM_FIRST_CHUNK_TIMEOUT` (default 30 s, 0 = off): a stream whose provider
+  sends nothing in that time fails over to the next key; a stream that has started is
+  never cut. `PALIMPSEST_STREAM_MAX_SECONDS` (default 600) cuts a reply still running
+  past the limit with one SSE error event.
+- `PALIMPSEST_AUTH_CACHE_SECONDS` (default 0 = off): remember an API-key lookup in
+  process to save a Redis round trip. With it on, a revoked key keeps working on other
+  gateway instances for up to that long.
+- Redis tuning: `PALIMPSEST_REDIS_MAX_CONNECTIONS`, `..._POOL_TIMEOUT`, `..._SOCKET_TIMEOUT`,
+  `..._SOCKET_CONNECT_TIMEOUT`, `..._HEALTH_CHECK_INTERVAL`, and
+  `PALIMPSEST_USAGE_MAX_PENDING` (background writes in flight; past it a record is
+  dropped and counted in `pgw_usage_records_dropped_total`).
+- **Key reveal and export.** With `PALIMPSEST_ALLOW_KEY_REVEAL=true` (environment only,
+  default off) an operator can copy one provider key or download every key with its
+  settings. Each reveal and export is audited, responses are `no-store`, and key
+  material never reaches a log line or an audit record.
+- Dashboard **Models** page and `GET /v1/operator/pool/models`: every model name clients
+  can call, with providers, active keys, status and provider-pinned names. Metadata
+  only, never key material.
+- Dashboard change feed (`GET /operator/v1/changes`) drives per-page auto-refresh that
+  pauses for open dialogs, unsaved forms and hidden tabs. The Supermode page refreshes
+  too, held while the operator is typing.
+- Pool Keys and Utilization are merged into one **Keys** page with key and user drawers,
+  deep links, a groups editor and the routing settings.
+- A paused model can be cleared on one key only (`key_id` on the clear-pause API).
+- Request records name the serving key; the Requests page and its CSV export link to it.
+
+### Changed
+- `PALIMPSEST_FAILURE_BACKOFF_MAX_SECONDS` defaults to 300 (a 1 h cap kept every key of a
+  shared free endpoint parked long after it recovered).
+- `PALIMPSEST_REQUEST_LOG_TTL_HOURS` defaults to 1 (was 24) and `0` skips the write. It
+  keeps the per-request `pgw:ops:request:<id>` record for troubleshooting only; no
+  dashboard page reads it, and the dashboard now labels it that way. The key counter
+  still settles.
+- Session lock retries start after `PALIMPSEST_SESSION_LOCK_POLL_MS` (default 50, was 100)
+  and double up to 1 s with jitter; the lock is taken in one Redis round trip.
+- Text fields, number fields and drop-downs share one style across the dashboard.
+
+### Fixed
+- The provider stream is closed when the client disconnects.
+- Fewer Redis round trips on the auth, session, persist, adapter and settle paths; the
+  call-history prune is atomic; a failed alert webhook is retried; 503 and status are
+  recorded correctly.
+- Dashboard: duplicate Live polls and timers, out-of-order responses, stale rows after
+  editing a shared model, and a Limits view that wrote on open.
 
 ## [1.4.0] - 2026-11-30
 

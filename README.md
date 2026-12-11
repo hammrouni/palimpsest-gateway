@@ -117,10 +117,12 @@ Everything below is built in. Nothing needs a plugin, a sidecar or a SaaS accoun
 - **Automatic failover**: rate limits, outages, exhausted quotas and rejected keys are retried on the next key within a fixed retry budget. When nothing is left, the client gets a `503` with a retry hint. A key that keeps failing backs off for longer each time, and keys refused by the provider are re-tested and resumed automatically.
 - **You choose how keys share traffic**: per-key priority (fallback tiers) and weight, with `priority`, `round_robin`, `least_used` or `weighted` routing, globally or per model.
 - **Key groups and key pins**: name an ordered set of keys and models (`model="group:coding"`), or pin one key (`model="key:groq-main/llama-3.3-70b"`), without naming a provider.
+- **Models page**: every model name clients can call (plain, `group:`, supermode) with the providers that serve it, active keys and status, so you see what is callable right now.
+- **Key reveal and export (opt-in)**: with `PALIMPSEST_ALLOW_KEY_REVEAL=true`, copy one provider key or export them all from the dashboard. Off by default, environment-only, audited. See [Security notes](#security-notes).
 - **Conversation memory**: per-user session history, so clients send only the new message, and failover keeps the context.
 - **Fairness**: per-user daily request caps and a pool low-water mark that throttles before the pool runs dry.
 - **Provider detail stays internal**: responses to users carry generic messages and stable error codes. Provider key material is never returned after creation.
-- **Operator dashboard**: Overview, Live Flow, Supermode, Keys (with groups), Users, Usage, Sessions, Requests, Performance, Costs, Alerts, Audit & Export, System and Configuration. Pages refresh themselves, and keys and users open in one side panel from anywhere.
+- **Operator dashboard**: Overview, Live Flow, Supermode, Keys (with groups), Models, Users, Usage, Sessions, Requests, Performance, Costs, Alerts, Audit & Export, System and Configuration. Pages refresh themselves, and keys and users open in one side panel from anywhere.
 - **Cost view from your own prices**: you enter per-model prices and an optional monthly budget; the gateway derives spend. Nothing is bundled, so prices never go stale silently.
 - **Alerts**: low pool capacity, key problems, high error rate, users near their cap, with an optional webhook.
 - **Audit trail and exports**: operator actions are recorded without key material; usage, requests and audit export as CSV.

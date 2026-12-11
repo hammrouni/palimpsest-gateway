@@ -284,12 +284,14 @@
         <div><dt>Learns from traffic</dt><dd>Context sizes, vision and tool support, model reliability and per-key rate limits are learned from what succeeds and what is refused, so the next request avoids what blocked this one.</dd></div>
         <div><dt>Live Flow</dt><dd>Watch each request travel from a client through the gateway to a provider and model and back, with a history of every call and which key served which model.</dd></div>
         <div><dt>Provider protection</dt><dd>A per-provider circuit breaker skips a provider in a real outage, and a concurrency gate caps requests in flight per provider. Neither spends a retry.</dd></div>
+        <div><dt>Routing strategies</dt><dd>Share traffic across keys by priority, round robin, least used or weight, globally or per model. A key that keeps failing backs off for longer each time.</dd></div>
+        <div><dt>Key groups and pins</dt><dd>Send <code>group:&lt;name&gt;</code> to an ordered set of keys, or <code>key:&lt;id&gt;/&lt;model&gt;</code> to one key. Failover stays inside the group.</dd></div>
         <div><dt>Key tests</dt><dd>Send one tiny real request through a key, or test every model of a key to find the ones the account can really use. A pass lifts a stale pause.</dd></div>
         <div><dt>Automatic failover</dt><dd>Rate limits, outages and exhausted quotas are retried within a fixed budget. 503 with a retry hint when nothing is left.</dd></div>
         <div><dt>Conversation memory</dt><dd>Per-user session history, so clients send only the new message and context survives a switch.</dd></div>
         <div><dt>Fairness controls</dt><dd>Per-user daily caps and a pool low-water mark that throttles before the pool runs dry.</dd></div>
         <div><dt>Keys stay private</dt><dd>Encrypted at rest, never returned after creation. Users only see generic errors and stable codes.</dd></div>
-        <div><dt>Operator dashboard</dt><dd>Key health and tests, usage, failovers, users, sessions, latency, costs, alerts and audit trail.</dd></div>
+        <div><dt>Operator dashboard</dt><dd>Key health and tests, a Models page, usage, failovers, users, sessions, latency, costs, alerts and audit trail.</dd></div>
         <div><dt>Costs from your prices</dt><dd>You enter per-model prices and a monthly budget. Nothing bundled, so nothing goes stale.</dd></div>
         <div><dt>Alerts and exports</dt><dd>Low capacity, key problems, error rate, optional webhook. CSV export for usage, requests and audit.</dd></div>
         <div><dt>Observable</dt><dd>One structured JSON log line per request, Prometheus metrics, and an ops view with provider and breaker state.</dd></div>

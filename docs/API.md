@@ -67,7 +67,7 @@ A streamed reply has a total time limit (`PALIMPSEST_STREAM_MAX_SECONDS`, defaul
 | `/operator/v1/accounts/{account_id}/disable` | `POST` | Disable a user account. |
 | `/operator/v1/accounts/{account_id}/enable` | `POST` | Re-enable a user account. |
 | `/operator/v1/accounts/{account_id}/daily-cap` | `POST` | Override one account's request cap until the next UTC midnight. Refused with `409 pool_low_water` while the pool is at its low-water mark. |
-| `/operator/v1/config` | `GET`, `PATCH` | Read and change runtime-tunable settings. |
+| `/operator/v1/config` | `GET`, `PATCH` | Read and change runtime-tunable settings, including `routing_strategy` (`priority`, `round_robin`, `least_used`, `weighted`), per-model `model_routing_strategies`, `failure_backoff_max_seconds` and `auto_resume_*`. |
 | `/operator/v1/usage` | `GET` | Token usage by account, provider and model. |
 | `/operator/v1/requests` | `GET` | Recent requests (metadata only). |
 | `/operator/v1/overview` | `GET` | Headline numbers for a period against the one before it. |
@@ -83,6 +83,7 @@ A streamed reply has a total time limit (`PALIMPSEST_STREAM_MAX_SECONDS`, defaul
 | `/operator/v1/supermode` | `GET` | Supermode settings, statistics for 1 to 90 days, recent supermode requests and the request limits learned for keys. |
 | `/operator/v1/supermode/ranking` | `GET` | The ranking supermode would use now for a request of a given size (`tokens`, `vision`, `tools`), with the reason each dropped model was left out. |
 | `/operator/v1/supermode/score` | `PUT`, `DELETE` | Set (`{"model", "quality"}`, 0 to 100) or drop a model's starting score. Applies on the next request; audited. |
+| `/operator/v1/changes` | `GET` | Change feed the dashboard polls to refresh a page only when its data moved. Cheap; metadata only. |
 | `/operator/v1/usage/recent` | `GET` | Recent requests filtered by `outcome`, `provider`, `account_id` and `since`. |
 | `/ops/overview` | `GET` | Pool, per-provider key states, in-flight count and breaker state, live sessions and the recent request mix. A section is `null` when its source is down. |
 | `/metrics` | `GET` | Prometheus text: `pgw_requests_total`, `pgw_provider_inflight`, `pgw_pool_keys`, `pgw_sessions_inflight` (refreshed at most every 30 s), `pgw_usage_records_dropped_total`. Scrape with an operator bearer token. |
