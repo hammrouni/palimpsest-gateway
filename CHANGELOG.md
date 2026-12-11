@@ -12,6 +12,10 @@ drift. The running version is shown in the dashboard's **System** section and in
 
 ## [Unreleased]
 
+### Added
+
+- Dashboard **Models** page and `GET /v1/operator/pool/models`: every model name clients can call, with providers, active keys, status and provider-pinned names.
+
 ## [1.4.0] - 2026-11-30
 
 ### Added

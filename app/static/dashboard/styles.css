@@ -2724,6 +2724,12 @@ h4 {
   align-items: center;
 }
 
+.model-pins {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .model-string code {
   padding: 1px 6px;
   font-size: 12px;

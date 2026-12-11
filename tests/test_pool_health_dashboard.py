@@ -71,6 +71,7 @@ _API_PATHS = {
     "/v1/operator/pool/failover-events",
     "/v1/operator/pool/unavailable-models",
     "/v1/operator/pool/unavailable-models/clear",
+    "/v1/operator/pool/models",
     "/v1/operator/pool/keys",
     "/v1/operator/pool/keys/{key_id}",
     "/v1/operator/pool/available-models",

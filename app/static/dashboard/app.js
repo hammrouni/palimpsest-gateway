@@ -148,6 +148,12 @@ const SECTIONS = [
     drawer: (id) => openKeyDrawer(id),
   },
   {
+    id: 'models',
+    label: 'Models',
+    endpoints: ['/v1/operator/pool/models'],
+    render: renderModels,
+  },
+  {
     id: 'users',
     label: 'Users',
     endpoints: ['/operator/v1/accounts'],
@@ -213,7 +219,7 @@ const SECTIONS = [
 /* Sidebar grouping by theme; every section id appears exactly once. */
 const NAV_GROUPS = [
   { title: 'Monitoring', ids: ['overview', 'live', 'supermode', 'performance', 'alerts'] },
-  { title: 'Key pool', ids: ['keys'] },
+  { title: 'Key pool', ids: ['keys', 'models'] },
   { title: 'Users', ids: ['users', 'sessions'] },
   { title: 'Activity & costs', ids: ['usage', 'requests', 'costs'] },
   { title: 'Administration', ids: ['audit', 'system', 'configuration'] },
@@ -226,6 +232,7 @@ const NAV_ICONS = {
   supermode: [['path', {d: 'M13 2 4 14h7l-1 8 9-12h-7z'}]],
   live: [['circle', {cx: '12', cy: '12', r: '2'}], ['path', {d: 'M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19 5a10 10 0 0 1 0 14M5 19a10 10 0 0 1 0-14'}]],
   alerts: [['path', {d: 'M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'}], ['path', {d: 'M10.3 21a1.94 1.94 0 0 0 3.4 0'}]],
+  models: [['path', {d: 'M12 3 3 7.5 12 12l9-4.5z'}], ['path', {d: 'm3 12 9 4.5 9-4.5M3 16.5 12 21l9-4.5'}]],
   keys: [['circle', {cx: '7.5', cy: '15.5', r: '4.5'}], ['path', {d: 'm10.7 12.3 9.8-9.8M16 7l3 3M14 9l2 2'}]],
   users: [['circle', {cx: '9', cy: '8', r: '4'}], ['path', {d: 'M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1'}], ['path', {d: 'M16 4.2a4 4 0 0 1 0 7.6M22 21v-1a6 6 0 0 0-4-5.6'}]],
   sessions: [['rect', {x: '3', y: '4', width: '18', height: '12', rx: '2'}], ['path', {d: 'M8 20h8M12 16v4'}]],
@@ -4877,6 +4884,144 @@ function renderUsage(view) {
   });
   registerPage({ refresh: () => loadUsage({ quiet: true }), intervalMs: AUTO_REFRESH_MS * 4, changes: ['account'] });
   loadUsage();
+}
+
+/* Models: every name a client can put in "model", and what serves it. */
+
+const models = { panel: null, table: null, list: [], search: '', kind: '', status: '', pager: newPager() };
+
+const MODEL_KINDS = [
+  ['', 'All types'],
+  ['model', 'Models'],
+  ['group', 'Key groups'],
+  ['supermode', 'Supermode'],
+];
+const MODEL_STATUSES = [
+  ['', 'Any status'],
+  ['available', 'Available'],
+  ['waiting', 'Waiting (cooldown or quota)'],
+  ['paused', 'Paused (not listed to clients)'],
+];
+const MODEL_STATUS_BADGES = { available: ['active', 'Available'], waiting: ['cooldown', 'Waiting'], paused: ['suspended', 'Paused'] };
+const MODEL_KIND_LABELS = { model: 'Model', group: 'Key group', supermode: 'Supermode' };
+
+function drawModels(fullList = models.list) {
+  models.list = fullList;
+  const needle = models.search.trim().toLowerCase();
+  const list = fullList.filter(
+    (row) =>
+      (!models.kind || row.kind === models.kind) &&
+      (!models.status || row.status === models.status) &&
+      (!needle || [row.id, ...row.providers, ...row.pinned].some((field) => field.toLowerCase().includes(needle)))
+  );
+  models.table.replaceChildren(
+    dataTable(
+      [
+        { label: 'Model name', cell: (row) => clientModelString(row.id, 'Copy ' + row.id) },
+        { label: 'Type', cell: (row) => MODEL_KIND_LABELS[row.kind] || row.kind },
+        {
+          label: 'Status',
+          cell: (row) => {
+            const [tone, label] = MODEL_STATUS_BADGES[row.status] || ['suspended', row.status];
+            return el('span', 'badge badge--' + tone, label);
+          },
+        },
+        { label: 'Providers', cell: (row) => row.providers.map((p) => PROVIDER_NAMES[p] || p).join(', ') },
+        {
+          label: 'Active keys',
+          cell: (row) => (row.kind === 'supermode' ? null : row.keys_active + ' of ' + row.keys_total),
+        },
+        {
+          label: 'Pin one provider',
+          cell: (row) => {
+            if (!row.pinned.length) {
+              return null;
+            }
+            const box = el('span', 'model-pins');
+            row.pinned.forEach((name) => box.append(clientModelString(name, 'Copy ' + name)));
+            return box;
+          },
+        },
+      ],
+      list,
+      fullList.length
+        ? 'No model matches these filters.'
+        : 'No model is served yet. Add a pool key with models on the Keys page.',
+      null,
+      { pager: models.pager, noun: 'model', redraw: () => drawModels() }
+    )
+  );
+}
+
+async function loadModels({ quiet = false } = {}) {
+  if (!quiet) {
+    models.panel.report('Loading models…', 'pending');
+  }
+  try {
+    const body = await apiFetch('/v1/operator/pool/models');
+    const listed = body.data.filter((row) => row.listed).length;
+    models.panel.report(body.data.length + ' name(s), ' + listed + ' listed to clients by GET /v1/models.', 'ok');
+    drawModels(body.data);
+    markUpdated();
+  } catch (err) {
+    if (ignorable(err)) {
+      return;
+    }
+    models.panel.report((quiet ? 'Refresh failed: ' : '') + err.message, 'error');
+  }
+}
+
+function renderModels(view) {
+  models.panel = createStatus();
+  models.table = el('div', 'table-wrap');
+
+  const search = el('input');
+  search.type = 'search';
+  search.placeholder = 'model or provider…';
+  search.value = models.search;
+  search.addEventListener('input', () => {
+    models.search = search.value;
+    models.pager.page = 1;
+    drawModels();
+  });
+  const kind = pairSelect(MODEL_KINDS, models.kind);
+  kind.addEventListener('change', () => {
+    models.kind = kind.value;
+    models.pager.page = 1;
+    drawModels();
+  });
+  const status = pairSelect(MODEL_STATUSES, models.status);
+  status.addEventListener('change', () => {
+    models.status = status.value;
+    models.pager.page = 1;
+    drawModels();
+  });
+
+  /* The endpoint users point an OpenAI client at; the same names are served there. */
+  const base = window.location.origin + '/v1';
+  const endpoint = el('p', 'note');
+  endpoint.append(
+    'Clients use base URL ',
+    clientModelString(base, 'Copy ' + base),
+    ' and list these names with ',
+    el('code', null, 'GET ' + base + '/models'),
+    '.'
+  );
+
+  mountPage(view, {
+    title: 'Models',
+    description: 'Every model name a client can call through this gateway.',
+    status: models.panel,
+    actions: [refreshButton(() => loadModels())],
+    tools: [labelled('Search', search), labelled('Type', kind), labelled('Status', status)],
+    content: [endpoint, models.table],
+  });
+  registerPage({
+    refresh: () => loadModels({ quiet: true }),
+    intervalMs: AUTO_REFRESH_MS,
+    changes: ['pool_key', 'pool_model', 'pool_group', 'pool.'],
+  });
+  loadModels();
 }
 
 /* Sessions */

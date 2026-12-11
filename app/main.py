@@ -43,6 +43,7 @@ from app.api.operator_supermode import router as operator_supermode_router
 from app.api.operator_usage import router as operator_usage_router
 from app.api.pool_groups import router as pool_groups_router
 from app.api.pool_key_reveal import router as pool_key_reveal_router
+from app.api.pool_models import router as pool_models_router
 from app.api.pool_routes import ops_router as pool_ops_router
 from app.api.pool_routes import router as pool_router
 from app.api.sessions import router as sessions_router
@@ -448,6 +449,7 @@ def create_app() -> FastAPI:
     app.include_router(pool_router)
     app.include_router(pool_ops_router)
     app.include_router(pool_groups_router)
+    app.include_router(pool_models_router)
     app.include_router(pool_key_reveal_router)
 
     mount_dashboard(app)

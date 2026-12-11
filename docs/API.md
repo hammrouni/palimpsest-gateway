@@ -39,6 +39,7 @@ A streamed reply has a total time limit (`PALIMPSEST_STREAM_MAX_SECONDS`, defaul
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
 | `/v1/operator/pool/keys` | `GET`, `POST` | List pool keys, or add one. Raw key material is never returned. |
+| `/v1/operator/pool/models` | `GET` | Every model name clients can call (models, `group:<name>`, supermode) with providers, active key counts and status. Feeds the dashboard **Models** page. |
 | `/v1/operator/pool/keys/{key_id}` | `GET`, `PATCH`, `DELETE` | Inspect, edit or remove a single pool key. |
 | `/v1/operator/pool/keys/{key_id}/suspend` | `POST` | Suspend a key from selection. |
 | `/v1/operator/pool/keys/{key_id}/resume` | `POST` | Return a suspended key to selection. |
