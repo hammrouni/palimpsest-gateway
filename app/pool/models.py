@@ -114,6 +114,10 @@ def clean_base_url(value: str) -> str:
     return value.rstrip("/")
 
 
+DEFAULT_PRIORITY = 100
+DEFAULT_WEIGHT = 1
+
+
 class KeyState(StrEnum):
     """Per-key state."""
 
@@ -143,6 +147,10 @@ class KeyCreate(BaseModel):
     # Whether supermode may pick the models this key serves. A key turned off
     # still serves direct requests; it is only left out of the automatic pick.
     supermode: bool = True
+    # Routing order among keys serving the same model: lower is tried first.
+    priority: int = Field(default=DEFAULT_PRIORITY, ge=0, le=1000)
+    # Share of traffic under the ``weighted`` strategy (relative to other keys).
+    weight: int = Field(default=DEFAULT_WEIGHT, ge=1, le=100)
 
     @field_validator("base_url")
     @classmethod
@@ -212,6 +220,9 @@ class KeyUpdate(BaseModel):
     base_url: str | None = None
     # Whether supermode may pick the models this key serves.
     supermode: bool | None = None
+    # Routing order (lower first) and weighted-strategy share.
+    priority: int | None = Field(default=None, ge=0, le=1000)
+    weight: int | None = Field(default=None, ge=1, le=100)
 
     @field_validator("base_url")
     @classmethod
@@ -246,11 +257,11 @@ class KeyUpdate(BaseModel):
     def _something_to_change(self) -> KeyUpdate:
         editable = {
             "models", "daily_cap", "token_cap", "label", "reset_at", "reset_period_hours",
-            "base_url", "supermode",
+            "base_url", "supermode", "priority", "weight",
         }
         if not self.model_fields_set & editable:
             raise ValueError("provide at least one field to change")
-        for required in ("reset_at", "reset_period_hours", "supermode"):
+        for required in ("reset_at", "reset_period_hours", "supermode", "priority", "weight"):
             if required in self.model_fields_set and getattr(self, required) is None:
                 raise ValueError(f"{required} cannot be cleared")
         if "models" in self.model_fields_set and self.models is None:
@@ -273,7 +284,11 @@ class KeyRecord(BaseModel):
     base_url: str | None = None
     # Whether supermode may pick the models this key serves.
     supermode: bool = True
+    priority: int = DEFAULT_PRIORITY
+    weight: int = DEFAULT_WEIGHT
     state: KeyState
+    # Consecutive failures per model since the last success (see failover backoff).
+    failure_streak: dict[str, int] = Field(default_factory=dict)
     operator_id: str | None = None
     last_modified_by: str | None = None
     created_at: datetime

@@ -38,6 +38,11 @@ _TUNABLE_FIELDS = _CORE_TUNABLES | {
     "share_models_by_provider",
     "master_model",
     "provider_master_models",
+    "routing_strategy",
+    "model_routing_strategies",
+    "failure_backoff_max_seconds",
+    "auto_resume_suspended",
+    "auto_resume_interval_seconds",
 }
 
 # Credentials and infrastructure that must never cross this boundary.
@@ -211,7 +216,7 @@ async def test_stored_overrides_round_trip_their_types(
         ("user_daily_cap", 0),
         ("cooldown_seconds", 0),
         ("failover_event_log_size", 0),
-        ("request_log_ttl_hours", 0),
+        ("request_log_ttl_hours", -1),
     ],
 )
 @pytest.mark.asyncio

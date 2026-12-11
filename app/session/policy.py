@@ -4,6 +4,7 @@ import logging
 import random
 import secrets
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -26,6 +27,16 @@ class SessionBusy(Exception):
         self.wait_ms = wait_ms
         self.retry_after_ms = retry_after_ms if retry_after_ms is not None else wait_ms
         super().__init__(f"Session busy; retry after {self.retry_after_ms}ms")
+
+
+class LockWaitAbandoned(Exception):
+    """The client went away while its request waited for the session lock."""
+
+
+# Upper bound of one wait between two lock attempts. The first wait is
+# ``poll_ms`` and each later one doubles, so hundreds of queued waiters on a hot
+# session poll Redis a few times a second instead of ten times each.
+_BACKOFF_CAP_MS = 1000
 
 
 @dataclass
@@ -72,14 +83,22 @@ async def acquire_turn_lock(
     session_id: str,
     wait_ms: int | None = None,
     poll_ms: int | None = None,
+    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
 ) -> TurnLock:
-    """Acquire the session lock, polling for up to ``wait_ms``.
+    """Acquire the session lock, retrying with backoff for up to ``wait_ms``.
+
+    Retries start after ``poll_ms`` and double up to ``_BACKOFF_CAP_MS``, each
+    jittered so waiters released together do not retry in lockstep.
+    ``is_disconnected`` (e.g. Starlette's ``Request.is_disconnected``) is
+    checked before every wait: a client that already gave up must not keep a
+    place in the queue for two minutes.
 
     Returns:
         A held ``TurnLock``; pass it to ``release_turn_lock`` exactly once.
 
     Raises:
         SessionBusy: Lock not acquired within wait_ms (caller should return 423)
+        LockWaitAbandoned: the client disconnected while waiting
     """
     if wait_ms is None or poll_ms is None:
         wait_ms, poll_ms = _get_wait_config()
@@ -92,19 +111,31 @@ async def acquire_turn_lock(
     acquired, token = await lock.acquire(lock_key, token)
     if not acquired:
         deadline = time.monotonic() + wait_ms / 1000.0
+        delay_ms = max(1.0, float(poll_ms))
         while not acquired:
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0:
                 # PTTL returns -1/-2 for no expiry / no key: not a useful hint.
                 ttl_ms = max(1, int(await redis.pttl(lock_key)))
                 raise SessionBusy(wait_ms=wait_ms, retry_after_ms=ttl_ms)
+            if is_disconnected is not None and await _gone(is_disconnected):
+                raise LockWaitAbandoned(lock_key)
             # Jitter so waiters do not retry in lockstep after a release.
-            sleep_s = min(poll_ms / 1000.0, remaining_s) * random.uniform(0.5, 1.0)
+            sleep_s = min(delay_ms / 1000.0, remaining_s) * random.uniform(0.5, 1.0)
             await asyncio.sleep(sleep_s)
+            delay_ms = min(delay_ms * 2, max(_BACKOFF_CAP_MS, float(poll_ms)))
             acquired, token = await lock.acquire(lock_key, token)
 
     renew_task = asyncio.create_task(_renew_loop(lock, lock_key, token))
     return TurnLock(lock=lock, lock_key=lock_key, token=token, renew_task=renew_task)
+
+
+async def _gone(is_disconnected: Callable[[], Awaitable[bool]]) -> bool:
+    """Whether the client left; a failing probe counts as still connected."""
+    try:
+        return bool(await is_disconnected())
+    except Exception:
+        return False
 
 
 async def release_turn_lock(turn_lock: TurnLock) -> None:

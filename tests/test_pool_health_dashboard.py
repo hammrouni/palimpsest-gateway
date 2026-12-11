@@ -56,6 +56,7 @@ _API_PATHS = {
     "/operator/v1/supermode/score",
     "/operator/v1/live",
     "/operator/v1/calls",
+    "/operator/v1/changes",
     "/operator/v1/metrics",
     "/operator/v1/keys",
     "/operator/v1/keys/{key_id}",
@@ -70,6 +71,7 @@ _API_PATHS = {
     "/v1/operator/pool/failover-events",
     "/v1/operator/pool/unavailable-models",
     "/v1/operator/pool/unavailable-models/clear",
+    "/v1/operator/pool/models",
     "/v1/operator/pool/keys",
     "/v1/operator/pool/keys/{key_id}",
     "/v1/operator/pool/available-models",
@@ -81,6 +83,10 @@ _API_PATHS = {
     "/v1/operator/pool/keys/{key_id}/resume",
     "/v1/operator/pool/keys/{key_id}/suspend",
     "/v1/operator/pool/sync-limits",
+    "/v1/operator/pool/groups",
+    "/v1/operator/pool/groups/{name}",
+    "/v1/operator/pool/keys/{key_id}/reveal",
+    "/v1/operator/pool/export-keys",
     "/v1/operator/pool/utilization",
 }
 

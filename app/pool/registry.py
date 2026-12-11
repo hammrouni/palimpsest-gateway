@@ -21,6 +21,8 @@ from app.core.ids import new_id
 from app.pool.limits import clear_observed
 from app.pool.models import (
     BASE_URL_PROVIDERS,
+    DEFAULT_PRIORITY,
+    DEFAULT_WEIGHT,
     KeyCreate,
     KeyRecord,
     KeyState,
@@ -83,6 +85,22 @@ end
 redis.call('PEXPIRE', KEYS[1], ARGV[1])
 return 1
 """
+
+
+def _streak_key(key_id: str) -> str:
+    """Consecutive failures per model of one key: ``{model: count}``."""
+    return f"pgw:pool:streak:{key_id}"
+
+
+# A streak nobody touched for a day is stale: the key has been idle, not failing.
+_STREAK_TTL_SECONDS = 86400
+
+
+def _int_field(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _model_state_key(key_id: str, model: str) -> str:
@@ -221,6 +239,8 @@ class PoolRegistry:
             "operator_id": operator_id or "",
             "last_modified_by": operator_id or "",
             "supermode": "1" if data.supermode else "0",
+            "priority": str(data.priority),
+            "weight": str(data.weight),
             "created_at": now.isoformat(),
             "updated_at": now.isoformat(),
         }
@@ -246,13 +266,15 @@ class PoolRegistry:
         pipe = self.redis.pipeline(transaction=False)
         pipe.hgetall(_record_key(key_id))
         pipe.hgetall(_state_key(key_id))
-        raw_record, raw_marker = await pipe.execute()
+        pipe.hgetall(_streak_key(key_id))
+        raw_record, raw_marker, raw_streak = await pipe.execute()
         decoded = _decode_dict(raw_record)
         if not decoded:
             return None
         try:
             state = self._resolve_state(decoded, _decode_dict(raw_marker))
-            return self._to_key_record(decoded, state)
+            streak = {m: _int_field(n, 0) for m, n in _decode_dict(raw_streak).items()}
+            return self._to_key_record(decoded, state, streak)
         except (KeyError, ValueError):
             return None  # corrupt or partial record
 
@@ -285,16 +307,21 @@ class PoolRegistry:
         for key_id in key_ids:
             pipe.hgetall(_record_key(key_id))
             pipe.hgetall(_state_key(key_id))
+            pipe.hgetall(_streak_key(key_id))
         rows = await pipe.execute()
 
         records: list[KeyRecord] = []
         for i, _key_id in enumerate(key_ids):
-            decoded = _decode_dict(rows[2 * i])
+            decoded = _decode_dict(rows[3 * i])
             if not decoded:
                 continue  # stale index entry
             try:
-                state = self._resolve_state(decoded, _decode_dict(rows[2 * i + 1]))
-                records.append(self._to_key_record(decoded, state))
+                state = self._resolve_state(decoded, _decode_dict(rows[3 * i + 1]))
+                streak = {
+                    model: _int_field(count, 0)
+                    for model, count in _decode_dict(rows[3 * i + 2]).items()
+                }
+                records.append(self._to_key_record(decoded, state, streak))
             except (KeyError, ValueError):
                 continue
         return records
@@ -337,6 +364,10 @@ class PoolRegistry:
             mapping["token_cap"] = "" if data.token_cap is None else str(data.token_cap)
         if "supermode" in data.model_fields_set:
             mapping["supermode"] = "1" if data.supermode else "0"
+        if "priority" in data.model_fields_set:
+            mapping["priority"] = str(data.priority)
+        if "weight" in data.model_fields_set:
+            mapping["weight"] = str(data.weight)
         if not await self._conditional_hset(_record_key(key_id), mapping):
             raise KeyNotFoundError(key_id)
         self._invalidate_list_cache()
@@ -393,6 +424,8 @@ class PoolRegistry:
         mapping = {"suspended": "0", "updated_at": now, "last_modified_by": operator_id or ""}
         if not await self._conditional_hset(_record_key(key_id), mapping):
             raise KeyNotFoundError(key_id)  # removed between read and write
+        # A resumed key starts with a clean failure record.
+        await self.redis.delete(_streak_key(key_id))
         self._invalidate_list_cache()
         decoded.update(mapping)
         state = self._resolve_state(decoded, _decode_dict(raw_marker))
@@ -408,6 +441,7 @@ class PoolRegistry:
         if digest:
             pipe.delete(_digest_key(digest))
         pipe.delete(_state_key(key_id))
+        pipe.delete(_streak_key(key_id))
         await pipe.execute()
         self._invalidate_list_cache()
         async for marker in self.redis.scan_iter(match=_state_key(key_id) + ":model:*", count=_SCAN_COUNT):
@@ -517,9 +551,13 @@ class PoolRegistry:
         not keep a working model out of rotation. The key's own state is untouched.
         """
         _require_valid_id(key_id)
-        cleared = bool(await self.redis.delete(_model_state_key(key_id, model)))
-        if cleared:
-            self._invalidate_list_cache()
+        pipe = self.redis.pipeline(transaction=False)
+        pipe.delete(_model_state_key(key_id, model))
+        # A fresh start: the next failure pauses for the base time again.
+        pipe.hdel(_streak_key(key_id), model)
+        deleted, _ = await pipe.execute()
+        cleared = bool(deleted)
+        self._invalidate_list_cache()
         return cleared
 
     async def model_paused_many(
@@ -559,8 +597,8 @@ class PoolRegistry:
                 continue
             if await self.redis.delete(_model_state_key(record.id, model)):
                 cleared.append(record.id)
-        if cleared:
-            self._invalidate_list_cache()
+            await self.redis.hdel(_streak_key(record.id), model)
+        self._invalidate_list_cache()
         return cleared
 
     async def effective_state(self, key_id: str) -> KeyState:
@@ -614,6 +652,30 @@ class PoolRegistry:
             model=model,
             reason=reason,
         )
+
+    async def bump_failure_streak(self, key_id: str, model: str) -> int:
+        """Count one more consecutive failure of ``model`` on the key; the new count.
+
+        The failover loop grows the pause with this count, so a key that keeps
+        failing is tried less and less often instead of every cooldown period.
+        """
+        _require_valid_id(key_id)
+        pipe = self.redis.pipeline(transaction=True)
+        pipe.hincrby(_streak_key(key_id), model, 1)
+        pipe.expire(_streak_key(key_id), _STREAK_TTL_SECONDS)
+        count, _ = await pipe.execute()
+        self._invalidate_list_cache()
+        return int(count)
+
+    async def reset_failure_streak(self, key_id: str, model: str | None = None) -> None:
+        """Forget the failure streak after a success (one model, or every model)."""
+        _require_valid_id(key_id)
+        if model is None:
+            removed = await self.redis.delete(_streak_key(key_id))
+        else:
+            removed = await self.redis.hdel(_streak_key(key_id), model)
+        if removed:
+            self._invalidate_list_cache()
 
     async def list_states(self) -> list[KeyStateView]:
         """All keys + effective state + reset_at + time-remaining-on-marker.
@@ -741,7 +803,12 @@ class PoolRegistry:
             return KeyState(marker["state"])
         return KeyState.ACTIVE
 
-    def _to_key_record(self, decoded: dict[str, Any], state: KeyState) -> KeyRecord:
+    def _to_key_record(
+        self,
+        decoded: dict[str, Any],
+        state: KeyState,
+        failure_streak: dict[str, int] | None = None,
+    ) -> KeyRecord:
         daily_cap = decoded.get("daily_cap")
         return KeyRecord(
             id=decoded["id"],
@@ -756,7 +823,11 @@ class PoolRegistry:
             base_url=decoded.get("base_url") or None,
             # Records written before the flag existed are eligible: it is opt-out.
             supermode=decoded.get("supermode", "1") != "0",
+            # Records written before routing order existed get the defaults.
+            priority=_int_field(decoded.get("priority"), DEFAULT_PRIORITY),
+            weight=max(1, _int_field(decoded.get("weight"), DEFAULT_WEIGHT)),
             state=state,
+            failure_streak={m: n for m, n in (failure_streak or {}).items() if n > 0},
             operator_id=decoded.get("operator_id") or None,
             last_modified_by=decoded.get("last_modified_by") or None,
             created_at=decoded["created_at"],

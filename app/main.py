@@ -41,6 +41,9 @@ from app.api.operator_live import router as operator_live_router
 from app.api.operator_ops import router as operator_ops_router
 from app.api.operator_supermode import router as operator_supermode_router
 from app.api.operator_usage import router as operator_usage_router
+from app.api.pool_groups import router as pool_groups_router
+from app.api.pool_key_reveal import router as pool_key_reveal_router
+from app.api.pool_models import router as pool_models_router
 from app.api.pool_routes import ops_router as pool_ops_router
 from app.api.pool_routes import router as pool_router
 from app.api.sessions import router as sessions_router
@@ -48,6 +51,7 @@ from app.config import apply_persisted_overrides, get_settings
 from app.core.ids import new_id
 from app.errors import GatewayError
 from app.logging.request_logger import log_request
+from app.pool.auto_resume import auto_resume_loop
 from app.pool.models import KeyCreate
 from app.pool.registry import DuplicateKeyError, PoolRegistry
 from app.store.config import ConfigStore
@@ -164,13 +168,32 @@ async def _retry_while_loading(operation, *, attempts: int = 30, delay: float = 
             await asyncio.sleep(delay)
 
 
+def build_redis_client(settings) -> aioredis.Redis:
+    """The shared Redis client, on a bounded pool that waits when it is full.
+
+    redis-py's default pool raises ``Too many connections`` the moment every
+    connection is busy, which turned a burst into a wave of 503s. A blocking
+    pool queues the caller for up to ``redis_pool_timeout`` seconds instead,
+    and the socket timeouts keep a stalled Redis from hanging a request (and
+    its session lock) indefinitely.
+    """
+    pool = aioredis.BlockingConnectionPool.from_url(
+        settings.redis_url,
+        decode_responses=True,
+        max_connections=settings.redis_max_connections,
+        timeout=settings.redis_pool_timeout,
+        socket_timeout=settings.redis_socket_timeout,
+        socket_connect_timeout=settings.redis_socket_connect_timeout,
+        health_check_interval=settings.redis_health_check_interval,
+    )
+    # ``from_pool`` hands the pool to the client, so ``aclose()`` closes it too.
+    return aioredis.Redis.from_pool(pool)
+
+
 async def init_store(app: FastAPI) -> None:
     """Connect to Redis, re-apply config overrides and seed bootstrap keys."""
     settings = get_settings()
-    redis_client = aioredis.from_url(
-        settings.redis_url,
-        decode_responses=True,
-    )
+    redis_client = build_redis_client(settings)
     app.state.store = RedisStore(redis_client)
 
     # A restarting Redis can answer BUSY for a while; wait for it.
@@ -264,12 +287,15 @@ async def lifespan(app: FastAPI):
             refresh_config_overrides(app.state.store.redis, interval)
         )
     alerter = asyncio.create_task(alert_loop(app.state.store.redis))
+    # Re-tests keys the gateway suspended and resumes those the provider accepts.
+    resumer = asyncio.create_task(auto_resume_loop(app.state.store.redis))
     yield
-    alerter.cancel()
-    try:
-        await alerter
-    except asyncio.CancelledError:
-        pass
+    for task in (alerter, resumer):
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
     if refresher is not None:
         refresher.cancel()
         try:
@@ -422,6 +448,9 @@ def create_app() -> FastAPI:
     app.include_router(operator_ops_router)
     app.include_router(pool_router)
     app.include_router(pool_ops_router)
+    app.include_router(pool_groups_router)
+    app.include_router(pool_models_router)
+    app.include_router(pool_key_reveal_router)
 
     mount_dashboard(app)
 

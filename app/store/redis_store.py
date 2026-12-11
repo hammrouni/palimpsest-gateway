@@ -7,6 +7,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
+from app.config import get_settings
 from app.core.crypto import hash_key, prefix_of
 from app.core.ids import new_id
 
@@ -21,6 +22,38 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 return 0
 """
+
+
+# The auth lookup in one round trip: hash -> key id -> key record -> owner
+# account. Every request authenticates, and four sequential reads made auth the
+# largest share of a request's Redis latency. The Python side re-applies the id
+# validation and status checks, so the outcome is the same as the four reads.
+# (Keys are derived inside the script; the gateway runs against one Redis node.)
+_AUTH_CACHE_MAX = 10_000
+
+_AUTH_LUA = """
+local key_id = redis.call('GET', KEYS[1])
+if not key_id then
+  return {}
+end
+local key_record = redis.call('HGETALL', 'pgw:user:api_key:' .. key_id)
+local owner = nil
+for i = 1, #key_record, 2 do
+  if key_record[i] == 'account_id' then owner = key_record[i + 1] end
+end
+local account = {}
+if owner and owner ~= '' then
+  account = redis.call('HGETALL', 'pgw:user:account:' .. owner)
+end
+return {key_id, key_record, account}
+"""
+
+
+def _pairs(values: Any) -> dict[Any, Any]:
+    """A Lua ``HGETALL`` reply (flat key/value list) as a dict."""
+    if not values:
+        return {}
+    return {values[i]: values[i + 1] for i in range(0, len(values) - 1, 2)}
 
 
 def _is_valid_id(value: str) -> bool:
@@ -56,6 +89,9 @@ class RedisStore:
         """
         self.redis = redis
         self._last_used_written: dict[str, float] = {}
+        self._auth_script = None
+        # key_hash -> (expires at, account); see ``auth_cache_seconds``.
+        self._auth_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def _decode_dict(self, data: dict[Any, Any]) -> dict[str, Any]:
         """Decode Redis response (handles bytes from fakeredis).
@@ -206,6 +242,7 @@ class RedisStore:
         await self.redis.delete(keys_set)
         await self.redis.delete(f"pgw:user:account:{account_id}")
         await self.redis.srem("pgw:user:accounts", account_id)
+        self.forget_auth()
         return True
 
     async def set_account_status(self, account_id: str, status: str) -> dict[str, Any] | None:
@@ -227,6 +264,7 @@ class RedisStore:
         if account is None:
             return None
         await self.redis.hset(f"pgw:user:account:{account_id}", "status", status)
+        self.forget_auth()
         return {**account, "status": status}
 
     async def account_by_key_hash(self, key_hash: str) -> dict[str, Any] | None:
@@ -246,21 +284,43 @@ class RedisStore:
             Account dict (with the resolved ``key_id`` included) or None if
             key invalid/revoked
         """
-        key_id = await self.redis.get(
-            f"pgw:user:api_key:by_hash:{key_hash}",
-        )
-        if not key_id:
-            return None
+        ttl = get_settings().auth_cache_seconds
+        if ttl > 0:
+            cached = self._auth_cache.get(key_hash)
+            if cached is not None and cached[0] > time.monotonic():
+                return dict(cached[1])
+        account = await self._account_by_key_hash(key_hash)
+        if ttl > 0 and account is not None:
+            if len(self._auth_cache) >= _AUTH_CACHE_MAX:
+                self._auth_cache.clear()  # bounded: forgetting only costs a lookup
+            self._auth_cache[key_hash] = (time.monotonic() + ttl, dict(account))
+        return account
 
+    def forget_auth(self) -> None:
+        """Drop every cached API-key lookup (after a revoke or account change)."""
+        self._auth_cache.clear()
+
+    async def _account_by_key_hash(self, key_hash: str) -> dict[str, Any] | None:
+        if self._auth_script is None:
+            self._auth_script = self.redis.register_script(_AUTH_LUA)
+        reply = await self._auth_script(keys=[f"pgw:user:api_key:by_hash:{key_hash}"])
+        if not reply:
+            return None
+        key_id, raw_key, raw_account = reply
         if isinstance(key_id, bytes):
             key_id = key_id.decode()
 
-        key_record = await self.get_key(key_id)
+        # Same checks as get_key / get_account: malformed ids never resolve.
+        key_record = self._decode_dict(_pairs(raw_key)) if _is_valid_id(key_id) else {}
         if not key_record or key_record.get("status") != "active":
             return None
 
         owner_id = key_record.get("account_id")
-        account = await self.get_account(owner_id) if owner_id else None
+        account = (
+            self._decode_dict(_pairs(raw_account))
+            if owner_id and _is_valid_id(owner_id)
+            else {}
+        )
         if not account or account.get("status") != "active":
             return None
 
@@ -399,6 +459,7 @@ class RedisStore:
         key_hash = key_record.get("key_hash")
         if key_hash:
             await self.redis.delete(f"pgw:user:api_key:by_hash:{key_hash}")
+        self.forget_auth()
 
         return True
 

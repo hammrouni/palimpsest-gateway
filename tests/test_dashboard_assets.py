@@ -68,13 +68,12 @@ def test_missing_bundle_directory_disables_the_dashboard_instead_of_crashing(
 
 @pytest.mark.asyncio
 async def test_init_store_reapplies_persisted_overrides(monkeypatch):
-    import redis.asyncio as aioredis
-
+    import app.main as main_module
     from app.main import init_store
     from app.store.config import ConfigStore
 
     fake = FakeRedis(decode_responses=True)
-    monkeypatch.setattr(aioredis, "from_url", lambda *a, **kw: fake)
+    monkeypatch.setattr(main_module, "build_redis_client", lambda *a, **kw: fake)
     await ConfigStore(fake).set_overrides({"cooldown_seconds": 97}, operator_id="op")
 
     settings = get_settings()

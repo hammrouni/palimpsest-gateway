@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -24,9 +25,16 @@ from litellm.exceptions import (
 )
 
 from app.config import get_settings
-from app.pool.limits import record_observed
-from app.pool.models import BASE_URL_PROVIDERS, DEFAULT_BASE_URLS, Provider
-from app.pool.registry import KeyNotFoundError, PoolRegistry
+from app.pool.limits import quota_blocked_until, rate_limit_headers, record_observed
+from app.pool.models import BASE_URL_PROVIDERS, DEFAULT_BASE_URLS, KeyState, Provider
+from app.pool.registry import (
+    KeyNotFoundError,
+    PoolRegistry,
+    _decode_dict,
+    _record_key,
+    _require_valid_id,
+)
+from app.usage.store import track
 
 litellm.verbose = False
 litellm.logging = False
@@ -194,8 +202,52 @@ async def attempt(
     """One provider attempt, then remember the rate-limit headers it came back with."""
     result = await _attempt_once(registry, key_id, model, messages, **params)
     if result.headers:
-        await record_observed(registry.redis, key_id, result.headers)
+        if result.ok and not _blocks_selection(result.headers):
+            # Off the response path: these headers only feed the operator views.
+            track(record_observed(registry.redis, key_id, result.headers))
+        else:
+            # Awaited: a failure's retry-after, or a served key now reporting no
+            # requests left, must be visible to the very next selection.
+            await record_observed(registry.redis, key_id, result.headers)
     return result
+
+
+def _blocks_selection(headers: dict) -> bool:
+    """Whether these headers would hold the key back from selection right now."""
+    observed = rate_limit_headers(headers)
+    if not observed:
+        return False
+    return (
+        quota_blocked_until(
+            {"headers": observed, "updated_at": datetime.now(UTC).isoformat()}
+        )
+        is not None
+    )
+
+
+async def _key_for_attempt(registry: PoolRegistry, key_id: str) -> tuple[Provider, str | None, str]:
+    """``(provider, base_url, decrypted key)`` from one read of the key's record.
+
+    ``registry.get`` followed by ``registry.get_key_material`` read the same
+    hash twice per attempt. The checks are theirs: an unknown id, a missing or
+    corrupt record and an undecryptable key all mean the candidate is gone.
+    """
+    try:
+        _require_valid_id(key_id)
+    except KeyNotFoundError as exc:
+        raise CandidateGoneError(key_id) from exc
+    decoded = _decode_dict(await registry.redis.hgetall(_record_key(key_id)))
+    if not decoded:
+        raise CandidateGoneError(key_id)
+    try:
+        record = registry._to_key_record(decoded, KeyState.ACTIVE)
+    except (KeyError, ValueError) as exc:
+        raise CandidateGoneError(key_id) from exc  # corrupt or partial record
+    try:
+        material = registry.secrets.decrypt(decoded["key_enc"])
+    except (KeyError, ValueError) as exc:
+        raise CandidateGoneError(key_id) from exc
+    return record.provider, record.base_url, material
 
 
 async def _attempt_once(
@@ -210,18 +262,9 @@ async def _attempt_once(
     Raises ``CandidateGoneError`` if the key was removed since selection. Any
     provider failure comes back as ``AttemptResult(ok=False, error=...)``.
     """
-    record = await registry.get(key_id)
-    if record is None:
-        raise CandidateGoneError(key_id)
-
-    try:
-        material = await registry.get_key_material(key_id)
-    except KeyNotFoundError as exc:
-        raise CandidateGoneError(key_id) from exc
-
-    provider = record.provider
+    provider, base_url, material = await _key_for_attempt(registry, key_id)
     mapped_model = _mapped_model(provider, model)
-    api_base = _api_base(provider, record.base_url)
+    api_base = _api_base(provider, base_url)
 
     filtered_params = {
         k: v for k, v in params.items() if k in _LITELLM_PARAM_WHITELIST

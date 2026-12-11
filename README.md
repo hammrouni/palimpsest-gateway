@@ -44,7 +44,7 @@ Palimpsest Gateway is one self-hosted endpoint that speaks the OpenAI API. Point
 
 | | |
 | :--- | :--- |
-| **Your apps never see a provider key** | Apps get one URL and their own gateway key. Provider keys stay inside, encrypted at rest, and are never shown again. |
+| **Your apps never see a provider key** | Apps get one URL and their own gateway key. Provider keys stay inside, encrypted at rest, and are never shown again, unless you turn on copying for yourself (`PALIMPSEST_ALLOW_KEY_REVEAL`, audited). |
 | **A dead key does not mean a failed request** | Rate limit, empty quota, outage or a refused key: the request moves to the next suitable key inside the same API call. |
 | **Conversations survive the switch** | The gateway remembers each session, so the next provider gets the context and the user notices nothing. |
 | **You see everything** | Live traffic, key health, per-user usage, latency, cost against your own prices, alerts and an audit trail. |
@@ -77,9 +77,11 @@ One dot per request, travelling from the client through the gateway to a provide
 
 ![Live Flow: clients on the left, the gateway in the middle, providers and models on the right](docs/screenshots/live.png)
 
-### Pool Keys and Utilization: know what every key can still do
+### Keys: know what every key can still do
 
-Add keys from any provider, test them with one real request, keep only the models an account can really use, and see each key's cap, state and next reset. When something is paused, the dashboard says why and when it comes back.
+Add keys from any provider, test them with one real request, keep only the models an account can really use, and see each key's cap, state and next reset. When something is paused, the dashboard says why and when it comes back. Click a key for one panel with its status, settings, errors and performance; every page keeps itself up to date without a Refresh button.
+
+(The screenshots below show the earlier separate Pool Keys and Utilization pages, now merged into Keys.)
 
 ![Pool Keys: every provider key with its models, state and actions](docs/screenshots/pool-keys.png)
 
@@ -112,11 +114,15 @@ Everything below is built in. Nothing needs a plugin, a sidecar or a SaaS accoun
 - **Limit sync**: check an OpenRouter key against OpenRouter's own numbers and correct the local cap and used count.
 - **Clear pauses**: when a key or model is held back, the dashboard says why (out of credits, daily limit, rate limit, model not available) and when it returns.
 - **Versioned**: releases follow Semantic Versioning and are listed in [CHANGELOG.md](CHANGELOG.md).
-- **Automatic failover**: rate limits, outages, exhausted quotas and rejected keys are retried on the next key within a fixed retry budget. When nothing is left, the client gets a `503` with a retry hint.
+- **Automatic failover**: rate limits, outages, exhausted quotas and rejected keys are retried on the next key within a fixed retry budget. When nothing is left, the client gets a `503` with a retry hint. A key that keeps failing backs off for longer each time, and keys refused by the provider are re-tested and resumed automatically.
+- **You choose how keys share traffic**: per-key priority (fallback tiers) and weight, with `priority`, `round_robin`, `least_used` or `weighted` routing, globally or per model.
+- **Key groups and key pins**: name an ordered set of keys and models (`model="group:coding"`), or pin one key (`model="key:groq-main/llama-3.3-70b"`), without naming a provider.
+- **Models page**: every model name clients can call (plain, `group:`, supermode) with the providers that serve it, active keys and status, so you see what is callable right now.
+- **Key reveal and export (opt-in)**: with `PALIMPSEST_ALLOW_KEY_REVEAL=true`, copy one provider key or export them all from the dashboard. Off by default, environment-only, audited. See [Security notes](#security-notes).
 - **Conversation memory**: per-user session history, so clients send only the new message, and failover keeps the context.
 - **Fairness**: per-user daily request caps and a pool low-water mark that throttles before the pool runs dry.
 - **Provider detail stays internal**: responses to users carry generic messages and stable error codes. Provider key material is never returned after creation.
-- **Operator dashboard**: Overview, Live Flow, Supermode, Pool Keys, Utilization & Failover, Users, Usage, Sessions, Requests, Performance, Costs, Alerts, Audit & Export, System and Configuration.
+- **Operator dashboard**: Overview, Live Flow, Supermode, Keys (with groups), Models, Users, Usage, Sessions, Requests, Performance, Costs, Alerts, Audit & Export, System and Configuration. Pages refresh themselves, and keys and users open in one side panel from anywhere.
 - **Cost view from your own prices**: you enter per-model prices and an optional monthly budget; the gateway derives spend. Nothing is bundled, so prices never go stale silently.
 - **Alerts**: low pool capacity, key problems, high error rate, users near their cap, with an optional webhook.
 - **Audit trail and exports**: operator actions are recorded without key material; usage, requests and audit export as CSV.
@@ -219,7 +225,7 @@ The gateway is running. To make your first request you need a provider key and a
 | `failed to resolve reference "redis:..."` | Your Docker cannot pull images - often a proxy or an offline machine. Check `docker pull redis:8.2-alpine`. |
 | Containers start but never become healthy | Run `docker compose logs app`. Most often the image is still building, or a stale container is holding the port: `docker compose down`. |
 | `401` on every request | Send a user API key (`pgw_live_…`) for `/v1/*` and the operator key for `/dashboard/`. See [Getting started](docs/GETTING_STARTED.md). |
-| Chat returns `503` | No pool key can serve that model: check the model name, and the key's state in **Pool Keys** (a key the provider refused is suspended automatically). |
+| Chat returns `503` | No pool key can serve that model: check the model name, and the key's state in **Keys** (a key the provider refused is suspended automatically). |
 | Chat requests fail but the dashboard works | No provider key in the pool. Set `PALIMPSEST_PROVIDER_API_KEY` in `.env`, or add a pool key through the Operator API. Everything else works without one. |
 | Dashboard loads but sign-in fails | You need the operator key, not a user key: `docker compose exec app cat /app/.secrets/operator_key`. |
 
@@ -294,7 +300,7 @@ The consequence is useful: **give limited keys a cap and leave unlimited keys un
 
 `/dashboard/` is a static single-page app served by the same process. It has no auth of its own: it holds your operator key in `sessionStorage` and sends it as a bearer token, which the operator API authenticates as it does for any client. It is served under a strict Content-Security-Policy with framing disabled, and assets are sent `no-cache` so a redeployed bundle is picked up immediately.
 
-Sections: **Overview**, **Live Flow**, **Supermode**, **Pool Keys**, **Utilization & Failover**, **Users**, **Usage**, **Sessions**, **Requests**, **Performance**, **Costs**, **Alerts**, **Audit & Export**, **System** and **Configuration**. Message content is never shown. See the [User Guide](docs/USER_GUIDE.md#operator-dashboard) for what each one does.
+Sections: **Overview**, **Live Flow**, **Supermode**, **Keys**, **Users**, **Usage**, **Sessions**, **Requests**, **Performance**, **Costs**, **Alerts**, **Audit & Export**, **System** and **Configuration**. Message content is never shown. See the [User Guide](docs/USER_GUIDE.md#operator-dashboard) for what each one does.
 
 ## Observability
 

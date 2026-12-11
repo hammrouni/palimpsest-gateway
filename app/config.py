@@ -36,7 +36,15 @@ TUNABLE_FIELDS: tuple[str, ...] = (
     "share_models_by_provider",
     "master_model",
     "provider_master_models",
+    "routing_strategy",
+    "model_routing_strategies",
+    "failure_backoff_max_seconds",
+    "auto_resume_suspended",
+    "auto_resume_interval_seconds",
 )
+
+# How keys that serve the same model share the traffic (see app.router.strategy).
+ROUTING_STRATEGIES: tuple[str, ...] = ("priority", "round_robin", "least_used", "weighted")
 
 
 # Tunables where null means "off" rather than "invalid".
@@ -58,6 +66,11 @@ class Settings(BaseSettings):
     provider_timeout: float = Field(default=60.0, gt=0)  # the failover loop stops at 2 x this
     provider_connect_timeout: float = Field(default=10.0, gt=0)  # connect timeout
     provider_read_timeout: float = Field(default=60.0, gt=0)  # first-byte / read timeout
+    # Streams only: a provider that sends nothing at all for this long after
+    # accepting the stream is given up on and the request fails over to the next
+    # key. Measured to the first chunk of any kind, so a model that thinks before
+    # writing is not cut off once it has started. 0 = only the read timeout.
+    stream_first_chunk_timeout: float = Field(default=30.0, ge=0)
 
     # How often each instance re-reads operator overrides from Redis. 0 disables.
     config_refresh_seconds: float = Field(default=5.0, ge=0)
@@ -72,6 +85,12 @@ class Settings(BaseSettings):
     # Self-service signup on POST /v1/accounts. When off, account creation
     # needs an operator key.
     allow_signup: bool = True
+
+    # Let operators copy a provider key back out (one, or export them all).
+    # Off by default: keys are otherwise never returned after they are added.
+    # Environment only, never runtime-tunable, so an operator key alone cannot
+    # switch it on. Every copy and export is audited.
+    allow_key_reveal: bool = False
 
     # Maximum length of a client-supplied X-Session-ID.
     max_session_id_length: int = Field(default=128, ge=1, le=512)
@@ -103,6 +122,21 @@ class Settings(BaseSettings):
     calls_retention_days: int = Field(default=7, ge=1, le=90)
     calls_max: int = Field(default=100000, ge=500, le=1000000)
 
+    # Key routing (runtime-tunable). ``routing_strategy`` orders the keys that
+    # serve one model; ``model_routing_strategies`` overrides it per model name.
+    routing_strategy: str = "priority"
+    model_routing_strategies: dict[str, str] = Field(default_factory=dict)
+    # A key/model that keeps failing pauses for cooldown_seconds x 2^(failures-1),
+    # up to this many seconds, and the count resets on its first success.
+    failure_backoff_max_seconds: int = Field(default=300, ge=1, le=86400)
+    # Keys the gateway suspended after a 401/403 are re-tested in the background
+    # every interval and resumed when the provider accepts them again.
+    auto_resume_suspended: bool = True
+    auto_resume_interval_seconds: int = Field(default=300, ge=30, le=86400)
+    # Consecutive "cannot connect" failures after which a key with its own
+    # base_url (a self-hosted server) is paused like a failing key.
+    connect_failure_threshold: int = Field(default=2, ge=1, le=100)
+
     # Per-provider circuit breaker: this many failed upstream attempts within
     # the window open it; it stays open for breaker_open_seconds, then one
     # probe request decides whether it closes.
@@ -113,11 +147,12 @@ class Settings(BaseSettings):
     # Per-provider cap on upstream attempts in flight at once.
     provider_max_concurrent: int = Field(default=8, ge=1)
 
-    # Session lock contention: wait up to WAIT_MS (polling every POLL_MS), then 423.
+    # Session lock contention: wait up to WAIT_MS, then 423. The first retry comes
+    # after POLL_MS, each later one waits twice as long (capped at 1 s, jittered).
     # Near the failover deadline (2 x provider_timeout), so a turn already in
     # flight can finish before a second request on the session gets 423.
     session_lock_wait_ms: int = 120000
-    session_lock_poll_ms: int = 100
+    session_lock_poll_ms: int = 50
 
     # Stored turns re-sent verbatim to a replacement provider on failover.
     verbatim_turns_n: int = Field(default=4, ge=1)
@@ -176,6 +211,27 @@ class Settings(BaseSettings):
     # model is exhausted. 0 = no model fallback.
     supermode_fallback_models: int = Field(default=2, ge=0, le=10)
 
+    # Hot-path reliability.
+    # Remember a successful API-key lookup in process for this many seconds, to
+    # save one Redis round trip per request. Off by default: with it on, a
+    # revoked key or disabled account keeps working on *other* gateway
+    # instances for up to this long (the instance that revoked it forgets at once).
+    auth_cache_seconds: float = Field(default=0.0, ge=0, le=60)
+    # Redis connection pool: at most ``redis_max_connections`` sockets; a request
+    # that finds them all busy waits up to ``redis_pool_timeout`` seconds for one
+    # instead of failing at once. Socket timeouts bound a stalled Redis.
+    redis_max_connections: int = Field(default=200, ge=1, le=10000)
+    redis_pool_timeout: float = Field(default=2.0, gt=0, le=60)
+    redis_socket_timeout: float = Field(default=5.0, gt=0, le=300)
+    redis_socket_connect_timeout: float = Field(default=2.0, gt=0, le=60)
+    redis_health_check_interval: int = Field(default=30, ge=0, le=3600)
+    # Fire-and-forget bookkeeping writes (usage, call history, live feed) allowed
+    # in flight at once; past this a record is dropped and counted, never queued.
+    usage_max_pending: int = Field(default=1000, ge=10, le=100000)
+    # A streamed reply is cut (one SSE error event, logged ``stream_interrupted``)
+    # once this many seconds have passed since the request arrived.
+    stream_max_seconds: float = Field(default=600.0, gt=0, le=86400)
+
     # Default pause after a transient provider failure, when the provider gives none.
     cooldown_seconds: int = Field(default=60, ge=1)
 
@@ -187,8 +243,10 @@ class Settings(BaseSettings):
     # 0 (no failover) is env-only; the runtime PATCH requires >= 1.
     retry_budget: int = Field(default=3, ge=0, le=20)
 
-    # Lifetime of the per-request settlement event.
-    request_log_ttl_hours: int = Field(default=24, ge=1)
+    # Hours the per-request settlement record (``pgw:ops:request:<id>``) is kept
+    # in Redis for troubleshooting with redis-cli. No dashboard page reads it, and
+    # it costs one Redis key per request while it lives. 0 = not written at all.
+    request_log_ttl_hours: int = Field(default=1, ge=0, le=8760)
 
     # Throttle new requests when capped pool capacity falls to this. 0 = off.
     pool_low_water_mark: int = Field(default=0, ge=0)
@@ -299,11 +357,35 @@ class ConfigPatch(BaseModel):
     cooldown_seconds: int | None = Field(default=None, ge=1)
     failover_max_wait_seconds: int | None = Field(default=None, ge=0, le=30)
     failover_event_log_size: int | None = Field(default=None, ge=1, le=1_000_000)
-    request_log_ttl_hours: int | None = Field(default=None, ge=1, le=8760)
+    request_log_ttl_hours: int | None = Field(default=None, ge=0, le=8760)
     share_models_by_provider: bool | None = None
     master_model: str | None = Field(default=None, max_length=200)
 
     provider_master_models: dict[str, str] | None = None
+    routing_strategy: str | None = None
+    model_routing_strategies: dict[str, str] | None = None
+    failure_backoff_max_seconds: int | None = Field(default=None, ge=1, le=86400)
+    auto_resume_suspended: bool | None = None
+    auto_resume_interval_seconds: int | None = Field(default=None, ge=30, le=86400)
+
+    @field_validator("routing_strategy")
+    @classmethod
+    def _known_strategy(cls, value: str | None) -> str | None:
+        if value is not None and value not in ROUTING_STRATEGIES:
+            raise ValueError(f"routing_strategy must be one of {', '.join(ROUTING_STRATEGIES)}")
+        return value
+
+    @field_validator("model_routing_strategies")
+    @classmethod
+    def _clean_model_strategies(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        """Known strategies only; a blank strategy drops that model's override."""
+        if value is None:
+            return None
+        cleaned = {model.strip(): (strategy or "").strip() for model, strategy in value.items()}
+        bad = sorted({s for s in cleaned.values() if s and s not in ROUTING_STRATEGIES})
+        if bad:
+            raise ValueError(f"unknown routing strategy: {', '.join(bad)}")
+        return {model: strategy for model, strategy in cleaned.items() if model and strategy}
 
     @field_validator("provider_master_models")
     @classmethod

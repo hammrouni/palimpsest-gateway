@@ -5,14 +5,18 @@ from redis.asyncio import Redis
 
 from app.session.store import SESSION_LOCK_TTL_SECONDS
 
-# Atomic compare-and-extend: only the current owner may extend its own TTL.
-_EXTEND_IF_OWNER_SCRIPT = """
+# Acquire or re-enter in one round trip: take the free lock, or extend it when
+# this token already owns it. A lock that expired and was claimed by a new owner
+# between two calls can never have its TTL extended by the old caller.
+_ACQUIRE_SCRIPT = """
+if redis.call('set', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then
+    return 1
+end
 if redis.call('get', KEYS[1]) == ARGV[1] then
     redis.call('pexpire', KEYS[1], ARGV[2])
     return 1
-else
-    return 0
 end
+return 0
 """
 
 # Atomic compare-and-delete: prevents releasing a lock you don't own.
@@ -37,16 +41,15 @@ class SessionLock:
         """
         self.redis = redis
         self.lock_ttl_ms = lock_ttl_ms
-        self._extend_if_owner = redis.register_script(_EXTEND_IF_OWNER_SCRIPT)
+        self._acquire = redis.register_script(_ACQUIRE_SCRIPT)
         self._release_if_owner = redis.register_script(_RELEASE_IF_OWNER_SCRIPT)
 
     async def acquire(self, lock_key: str, token: str | None = None) -> tuple[bool, str]:
         """Acquire a lock with owner token (NX, with TTL).
 
-        Re-acquiring with the same token extends TTL (re-entrant). The
-        re-entrant check-and-extend is a single atomic Lua script, so a lock
-        that expires and is claimed by a new owner between the failed SET
-        and the extend can never have its TTL extended by the old caller.
+        Re-acquiring with the same token extends TTL (re-entrant). The SET NX
+        and the owner check run as one Lua script: a waiter polling a busy lock
+        costs one round trip per try, not two.
 
         Args:
             lock_key: Redis lock key
@@ -57,23 +60,8 @@ class SessionLock:
         """
         if token is None:
             token = secrets.token_hex(16)
-
-        # SET lock_key token NX PX lock_ttl_ms
-        result = await self.redis.set(
-            lock_key,
-            token,
-            nx=True,
-            px=self.lock_ttl_ms,
-        )
-
-        if result:
-            return True, token
-
-        # Re-entrant acquire: atomically extend only if we're the current owner.
-        extended = await self._extend_if_owner(
-            keys=[lock_key], args=[token, self.lock_ttl_ms]
-        )
-        return bool(extended), token
+        acquired = await self._acquire(keys=[lock_key], args=[token, self.lock_ttl_ms])
+        return bool(acquired), token
 
     async def release(self, lock_key: str, token: str) -> bool:
         """Release a lock (atomic compare-and-delete).

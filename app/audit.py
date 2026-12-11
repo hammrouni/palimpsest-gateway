@@ -15,6 +15,12 @@ logger = logging.getLogger("palimpsest.audit")
 _KEY = "pgw:audit"
 _MAX = 5000
 
+# The change feed: one small entry per audited action, read by the dashboard to
+# refresh what another operator (or another tab) just changed. A capped stream,
+# so a reader holds a cursor and gets only what is new.
+CHANGES_STREAM = "pgw:ops:changes"
+CHANGES_MAX = 1000
+
 
 async def audit(
     redis: Any,
@@ -38,6 +44,20 @@ async def audit(
             await pipe.execute()
     except Exception:
         logger.error("audit write failed for %s", action, exc_info=True)
+    await _announce(redis, action, target, record["ts"])
+
+
+async def _announce(redis: Any, action: str, target: str | None, ts: str) -> None:
+    """Add the change to the feed. Never raises: the action already happened."""
+    try:
+        await redis.xadd(
+            CHANGES_STREAM,
+            {"action": action, "target": target or "", "ts": ts},
+            maxlen=CHANGES_MAX,
+            approximate=True,
+        )
+    except Exception:
+        logger.warning("change feed write failed for %s", action, exc_info=True)
 
 
 async def recent_audit(redis: Any, limit: int, action: str | None = None) -> list[dict[str, Any]]:

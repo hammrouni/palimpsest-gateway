@@ -17,6 +17,7 @@ from app.config import get_settings
 from app.errors import GatewayError
 from app.pool.models import KeyState
 from app.pool.registry import PoolRegistry
+from app.router.groups import GROUP_PREFIX, GroupStore
 from app.router.supermode import SUPERMODE_MODEL
 from app.router.target import providers_by_model, qualified
 from app.store.redis_store import RedisStore
@@ -46,6 +47,11 @@ async def _served_models(store: RedisStore) -> list[dict]:
     if created:
         # Supermode is served whenever anything is: the gateway picks the model.
         created[SUPERMODE_MODEL] = min(created.values())
+        # Operator-defined key groups are model names too (group:<name>).
+        active = {r.id for r in records if r.state != KeyState.SUSPENDED}
+        for group in await GroupStore(store.redis).list():
+            if any(m.key_id in active for m in group.members):
+                created[GROUP_PREFIX + group.name] = created[SUPERMODE_MODEL]
     return [
         {"id": model, "object": "model", "created": created[model], "owned_by": _OWNER}
         for model in sorted(created)

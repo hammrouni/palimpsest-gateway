@@ -39,6 +39,13 @@ MIGRATE_BATCH = 500
 # Accounts whose legacy index has been fully moved into the ZSET (per process).
 _MIGRATED: set[str] = set()
 
+# In-process memory of the sweep marker, kept on the Redis client (one per
+# process in production, one per test client): an account checked here within
+# ``CLEANUP_INTERVAL_SECONDS`` skips the ``SET NX`` round trip entirely, which
+# otherwise ran on every session read. Bounded so idle accounts cannot grow it.
+_SWEEP_GATE_ATTR = "_pgw_session_sweep_gate"
+_SWEEP_GATE_MAX = 10000
+
 # Idempotent claim: seed the full record only when the id field is new, so a
 # reader never sees a record with only ``id`` set.
 _CREATE_OR_CLAIM_SCRIPT = """
@@ -601,6 +608,16 @@ class SessionStore:
         delete; only a small oldest-first batch is checked for a hash that
         disappeared before its score did.
         """
+        gate = self._sweep_gate()
+        now_mono = time.monotonic()
+        if gate.get(account_id, 0.0) > now_mono:
+            return
+        if len(gate) >= _SWEEP_GATE_MAX:
+            for stale_account in [a for a, until in gate.items() if until <= now_mono]:
+                del gate[stale_account]
+            if len(gate) >= _SWEEP_GATE_MAX:
+                gate.clear()
+        gate[account_id] = now_mono + CLEANUP_INTERVAL_SECONDS
         swept = await self.redis.set(
             f"pgw:user:{account_id}:sessions:swept",
             "1",
@@ -625,6 +642,17 @@ class SessionStore:
         stale = [sid for sid, exists in zip(member_ids, alive, strict=True) if not exists]
         if stale:
             await self.redis.zrem(index_key, *stale)
+
+    def _sweep_gate(self) -> dict[str, float]:
+        """Per-client map of account -> monotonic time its next sweep check is due."""
+        gate = getattr(self.redis, _SWEEP_GATE_ATTR, None)
+        if gate is None:
+            gate = {}
+            try:
+                setattr(self.redis, _SWEEP_GATE_ATTR, gate)
+            except AttributeError:
+                pass  # a client that takes no attributes just keeps the Redis marker
+        return gate
 
     async def live_session_count(self) -> int:
         """Session records across all accounts (history, lock and index keys excluded)."""

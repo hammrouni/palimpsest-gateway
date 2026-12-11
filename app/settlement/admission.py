@@ -10,6 +10,7 @@ import logging
 import math
 import pathlib
 import sys
+import time as clock
 from dataclasses import dataclass
 from datetime import UTC, datetime, time
 
@@ -23,6 +24,13 @@ _LUA_PATH = pathlib.Path(__file__).parent / "admission.lua"
 _LUA_SRC = _LUA_PATH.read_text(encoding="utf-8")
 
 logger = logging.getLogger("palimpsest.settlement.admission")
+
+# The low-water check sums every capped key's remaining capacity: one pipelined
+# read per key. On the request path the sum is reused for this long (per Redis
+# client), so a burst of requests costs one pool read a second, not one each.
+# The mark is a fairness throttle, so a sum up to a second old is accurate enough.
+_AGGREGATE_CACHE_SECONDS = 1.0
+_AGGREGATE_CACHE_ATTR = "_pgw_low_water_aggregate"
 
 USER_QUOTA_EXHAUSTED = "user_quota_exhausted"
 POOL_LOW_WATER = "pool_low_water"
@@ -106,6 +114,20 @@ async def _aggregate_remaining(redis: Redis) -> int:
     return sum(capped)
 
 
+async def _cached_aggregate_remaining(redis: Redis) -> int:
+    """``_aggregate_remaining``, reused for ``_AGGREGATE_CACHE_SECONDS``."""
+    cached = getattr(redis, _AGGREGATE_CACHE_ATTR, None)
+    now = clock.monotonic()
+    if cached is not None and now - cached[0] < _AGGREGATE_CACHE_SECONDS:
+        return cached[1]
+    value = await _aggregate_remaining(redis)
+    try:
+        setattr(redis, _AGGREGATE_CACHE_ATTR, (now, value))
+    except AttributeError:
+        pass  # a client that takes no attributes is simply never cached
+    return value
+
+
 async def admit(account_id: str, *, redis: Redis) -> AdmissionResult:
     """Per-account cap, then the pool low-water mark.
 
@@ -131,7 +153,7 @@ async def admit(account_id: str, *, redis: Redis) -> AdmissionResult:
         # Not atomic with the increment below: a concurrent settlement can let
         # one extra request through. Accepted; this is a fairness throttle and
         # settlement's per-key guard still prevents going over a key's cap.
-        aggregate_remaining = await _aggregate_remaining(redis)
+        aggregate_remaining = await _cached_aggregate_remaining(redis)
         if aggregate_remaining <= water_mark:
             return AdmissionResult(
                 admitted=False,

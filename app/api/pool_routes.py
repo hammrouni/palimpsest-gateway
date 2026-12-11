@@ -5,6 +5,7 @@ with 403.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Annotated, Any
 
@@ -135,6 +136,9 @@ def _key_record_body(record: Any) -> dict:
         "label": record.label,
         "base_url": record.base_url,
         "supermode": record.supermode,
+        "priority": record.priority,
+        "weight": record.weight,
+        "failure_streak": record.failure_streak,
         "state": record.state.value,
         "operator_id": record.operator_id,
         "last_modified_by": record.last_modified_by,
@@ -534,10 +538,14 @@ async def get_unavailable_models(
 
 
 class ClearUnavailableModel(BaseModel):
-    """The paused model to lift; ``provider`` narrows it to one provider's keys."""
+    """The paused model to lift; ``provider`` or ``key_id`` narrows where.
+
+    ``key_id`` lifts it on that one key only (the key drawer's Clear).
+    """
 
     model: str = Field(min_length=1, max_length=200)
     provider: Provider | None = None
+    key_id: str | None = Field(default=None, max_length=64)
 
 
 @ops_router.post("/unavailable-models/clear")
@@ -554,7 +562,13 @@ async def clear_unavailable_model(
     model = body.model.strip()
     if not model:
         raise _invalid_request(param="model")
-    cleared = await _pool_call(registry.clear_model_pauses, model, body.provider)
+    if body.key_id:
+        if await _pool_call(registry.get, body.key_id) is None:
+            raise _key_not_found()
+        lifted = await _pool_call(registry.clear_model_pause, body.key_id, model)
+        cleared = [body.key_id] if lifted else []
+    else:
+        cleared = await _pool_call(registry.clear_model_pauses, model, body.provider)
     await audit(
         registry.redis,
         operator["id"],
@@ -563,6 +577,7 @@ async def clear_unavailable_model(
         {
             "model": model,
             "provider": body.provider.value if body.provider else None,
+            "key_id": body.key_id,
             "keys": len(cleared),
         },
     )
@@ -579,8 +594,12 @@ async def get_failover_events(
     operator: Annotated[dict, Depends(get_current_operator)],
     limit: int = 50,
     before: str | None = None,
+    key_id: str | None = None,
 ):
-    """Failover records, newest first, cursor-paginated by ``before``."""
+    """Failover records, newest first, cursor-paginated by ``before``.
+
+    ``key_id`` keeps only the events that left or reached that pool key.
+    """
     if limit < 1 or limit > 500:
         raise _invalid_request(param="limit")
     if before is not None:
@@ -588,6 +607,32 @@ async def get_failover_events(
             datetime.fromisoformat(before)
         except ValueError as exc:
             raise _invalid_request(param="before") from exc
+    if key_id is not None and not _KEY_ID_RE.fullmatch(key_id):
+        raise _invalid_request(param="key_id")
 
-    events, next_before = await _pool_call(recent_failover_events, limit, before, redis=redis)
-    return {"events": events, "next_before": next_before}
+    if key_id is None:
+        events, next_before = await _pool_call(recent_failover_events, limit, before, redis=redis)
+        return {"events": events, "next_before": next_before}
+    return await _key_failover_events(redis, key_id, limit, before)
+
+
+_KEY_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# Pages of the event log one per-key read looks through before it stops.
+_KEY_EVENT_PAGES = 10
+
+
+async def _key_failover_events(redis: Any, key_id: str, limit: int, before: str | None) -> dict:
+    """The newest ``limit`` events of one key; ``next_before`` resumes the scan."""
+    matched: list[dict] = []
+    cursor = before
+    for _ in range(_KEY_EVENT_PAGES):
+        page, next_before = await _pool_call(recent_failover_events, 500, cursor, redis=redis)
+        for event in page:
+            if key_id in (event.get("source_key_id"), event.get("target_key_id")):
+                matched.append(event)
+                if len(matched) == limit:
+                    return {"events": matched, "next_before": event.get("ts")}
+        if next_before is None:
+            return {"events": matched, "next_before": None}
+        cursor = next_before
+    return {"events": matched, "next_before": cursor}

@@ -55,11 +55,14 @@ if delta > 0 then
   end
 end
 
-if moved == 1 then
-  redis.call('HSET', KEYS[3], 'event', ARGV[6])
-else
-  redis.call('HSET', KEYS[3], 'event', ARGV[9])
+-- ARGV[7] = 0: the operator keeps no per-request record.
+if tonumber(ARGV[7]) > 0 then
+  if moved == 1 then
+    redis.call('HSET', KEYS[3], 'event', ARGV[6])
+  else
+    redis.call('HSET', KEYS[3], 'event', ARGV[9])
+  end
+  redis.call('EXPIRE', KEYS[3], ARGV[7])
 end
-redis.call('EXPIRE', KEYS[3], ARGV[7])
 
 return {moved, new_used}

@@ -2,7 +2,8 @@
 
 Every request that reaches a terminal state is settled exactly once, here.
 ``settle()`` never raises: a failure is logged (ids only) and reported as
-``SettlementResult(settled=False, ...)``.
+``SettlementResult(settled=False, failed=True, ...)``. ``settled=False`` alone is
+a normal no-op (no key served, cap guard, duplicate), not a fault.
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import json
 import logging
 import pathlib
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from redis.asyncio import Redis
@@ -80,6 +81,9 @@ class SettlementResult:
     settled: bool
     event_key: str
     new_used: int | None
+    # True only when settlement itself broke (Redis fault): the counter and the
+    # event may be missing. Excluded from equality so results compare on outcome.
+    failed: bool = field(default=False, compare=False)
 
 
 def _attribution(trace: FailoverTrace) -> tuple[str | None, list[str]]:
@@ -117,7 +121,12 @@ async def settle(inp: SettlementInput, *, redis: Redis) -> SettlementResult:
 
         if settled_key is not None and delta > 0:
             registry = PoolRegistry(redis)
-            record = await registry.get(settled_key)
+            # The cached pool listing (``pool_cache_seconds``) already holds the
+            # cap and reset schedule the router just used; read the key only
+            # when it is not there (added after the listing was cached).
+            record = next(
+                (r for r in await registry.list() if r.id == settled_key), None
+            ) or await registry.get(settled_key)
             if record is None:
                 # The key was removed after serving; no cap data, no increment.
                 delta = 0
@@ -214,4 +223,6 @@ async def settle(inp: SettlementInput, *, redis: Redis) -> SettlementResult:
         logger.error(
             json.dumps({"event": "settlement_failed", "request_id": inp.request_id}), exc_info=True
         )
-        return SettlementResult(settled_key=None, settled=False, event_key=event_key, new_used=None)
+        return SettlementResult(
+            settled_key=None, settled=False, event_key=event_key, new_used=None, failed=True
+        )

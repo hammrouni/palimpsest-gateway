@@ -358,7 +358,7 @@ async def export_requests(
     account_id: Annotated[str | None, Query(max_length=128)] = None,
 ) -> Response:
     data = await UsageStore(store.redis).recent(limit, account_id)
-    header = ["timestamp", "request_id", "account_id", "session_id", "provider", "model", "status_code",
+    header = ["timestamp", "request_id", "account_id", "session_id", "provider", "key_id", "model", "status_code",
               "outcome", "latency_ms", "stream", "attempts", "prompt_tokens", "completion_tokens"]
     return _csv(header, [[r.get(h) for h in header] for r in data], "requests.csv")
 

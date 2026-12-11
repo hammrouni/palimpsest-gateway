@@ -96,6 +96,12 @@ const livePage = {
   lastPollAt: 0,
   seen: 0,
   dirty: true,
+  /* One poll at a time: a slow answer must not overlap the next tick's request
+     (both would ingest the same events). */
+  polling: false,
+  /* Bumped by every start and stop, so a start still in its first loads when
+     the page is left (or opened again) never installs its timers. */
+  run: 0,
 };
 
 function liveActive() {
@@ -103,6 +109,7 @@ function liveActive() {
 }
 
 function liveStop() {
+  livePage.run += 1;
   clearInterval(livePage.pollTimer);
   clearInterval(livePage.tickTimer);
   livePage.pollTimer = null;
@@ -921,9 +928,11 @@ async function livePoll() {
     return;
   }
   /* Even paused, keep polling: it keeps the gateway recording and the cursor current. */
-  if (document.hidden) {
+  if (document.hidden || livePage.polling) {
     return;
   }
+  const run = livePage.run;
+  livePage.polling = true;
   try {
     const gap = livePage.lastPollAt && Date.now() - livePage.lastPollAt > LIVE_GAP_MS;
     if (gap) {
@@ -931,7 +940,7 @@ async function livePoll() {
     }
     const query = livePage.cursor ? '?after=' + encodeURIComponent(livePage.cursor) : '?limit=100';
     const data = await apiFetch(LIVE_PATH + query);
-    if (!liveActive()) {
+    if (!liveActive() || run !== livePage.run) {
       return;
     }
     livePage.lastPollAt = Date.now();
@@ -947,12 +956,18 @@ async function livePoll() {
     } else {
       livePage.panel.report(err.message, 'error');
     }
+  } finally {
+    livePage.polling = false;
   }
 }
 
 function liveTick() {
   if (!liveActive()) {
     liveStop();
+    return;
+  }
+  /* Nothing to see on a hidden tab: no redraws, no key reloads. */
+  if (document.hidden) {
     return;
   }
   if (livePage.paused) {
@@ -1006,8 +1021,16 @@ function liveReset() {
 }
 
 async function liveStart() {
+  liveStop();
+  const run = livePage.run;
+  /* Left or re-opened while loading: this start is stale and must not install
+     a second pair of timers. */
+  const stale = () => run !== livePage.run || !liveActive();
   try {
     await Promise.all([liveLoadKeys(), loadAccountNames().catch(() => null)]);
+    if (stale()) {
+      return;
+    }
     await liveLoadHistory();
   } catch (err) {
     if (err instanceof SignedOut) {
@@ -1015,11 +1038,19 @@ async function liveStart() {
     }
     livePage.panel.report(err.message, 'error');
   }
+  if (stale()) {
+    return;
+  }
   const seen = new Set(livePage.keyRecords.filter((key) => key.state !== 'suspended').map((key) => key.provider));
   livePage.providers = [...seen].sort().map((id) => ({ id, y: 0, active: 0, last: '', el: null, wire: null }));
   liveLayout();
   liveReset();
   await livePoll();
+  if (stale()) {
+    return;
+  }
+  clearInterval(livePage.pollTimer);
+  clearInterval(livePage.tickTimer);
   livePage.pollTimer = setInterval(livePoll, LIVE_POLL_MS);
   livePage.tickTimer = setInterval(liveTick, 500);
 }
@@ -1148,6 +1179,8 @@ function renderLive(view) {
     actions: [livePage.slowButton, livePage.pauseButton, refreshButton(() => liveReloadHistory(), 'Reload history')],
     content: [livePage.root],
   });
+  /* Leaving the page stops its polling and timers at once. */
+  registerPage({ dispose: liveStop });
   liveDrawNow();
   liveStart();
 }

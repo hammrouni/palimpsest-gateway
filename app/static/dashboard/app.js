@@ -21,6 +21,23 @@ const EVENTS_MAX_LOADED = 500;
 const ACCOUNTS_PATH = '/operator/v1/accounts';
 const CREATE_ACCOUNT_PATH = '/v1/accounts';
 const CONFIG_PATH = '/operator/v1/config';
+const GROUPS_PATH = '/v1/operator/pool/groups';
+const CHANGES_PATH = '/operator/v1/changes';
+
+/* How keys that serve the same model share the traffic. Mirrors the server's list. */
+const ROUTING_STRATEGIES = ['priority', 'round_robin', 'least_used', 'weighted'];
+const STRATEGY_LABELS = {
+  priority: 'Priority',
+  round_robin: 'Round robin',
+  least_used: 'Least used',
+  weighted: 'Weighted',
+};
+const STRATEGY_HINTS = {
+  priority: 'Lowest priority number first, then the key with the most cap left.',
+  round_robin: 'Rotate evenly across the keys.',
+  least_used: 'The key with the fewest requests in the last minute.',
+  weighted: 'Random, in proportion to each key’s weight.',
+};
 
 /* The tunables the operator may change, in the order they are shown. Mirrors the
    server's allowlist — anything not listed here is not writable, so the form
@@ -42,14 +59,25 @@ const CONFIG_FIELDS = [
     hint: 'When every key is rate-limited but one is back within this many seconds, wait for it instead of answering 429. 0 = off.' },
   { name: 'failover_event_log_size', label: 'Failover event log size', type: 'number', min: 1, step: 1,
     hint: 'Events retained in the bounded mirror list.' },
-  { name: 'request_log_ttl_hours', label: 'Request log TTL (h)', type: 'number', min: 1, step: 1,
-    hint: 'How long request logs are retained.' },
+  { name: 'request_log_ttl_hours', label: 'Settlement record TTL (h)', type: 'number', min: 0, step: 1,
+    hint: 'Hours each request’s settlement record is kept in Redis for troubleshooting (redis-cli). No page here reads it, and every request adds one Redis key while it lives. 0 = do not keep it. The Requests page and call history have their own limits.' },
   { name: 'share_models_by_provider', label: 'Share models by provider', type: 'checkbox',
     hint: 'A key serves every model any key of its provider lists, and saving the models of one key copies that list to every key of the provider.' },
   { name: 'master_model', label: 'Master model (whole gateway)', type: 'select',
     hint: 'When set, every request is served by this model, whatever model the client asks for. It wins over the per-provider masters.' },
   { name: 'provider_master_models', label: 'Master model per provider', type: 'provider-map',
     hint: 'A request for any model a provider serves goes to the master chosen for that provider. Providers left unset keep the requested model.' },
+  { name: 'routing_strategy', label: 'Routing strategy', type: 'choice', options: ['priority', 'round_robin', 'least_used', 'weighted'],
+    heading: 'Key routing',
+    hint: 'How the keys that serve one model share its traffic. Every strategy uses the keys with the lowest priority number first; inside that level, Priority: most cap left first. Round robin: rotate evenly. Least used: fewest requests in the last minute. Weighted: random, in proportion to weight.' },
+  { name: 'model_routing_strategies', label: 'Strategy per model', type: 'strategy-map',
+    hint: 'Overrides the routing strategy for the models listed here. Models not listed use the strategy above.' },
+  { name: 'failure_backoff_max_seconds', label: 'Longest failure backoff (s)', type: 'number', min: 1, max: 86400, step: 1,
+    hint: 'A key and model that keep failing pause for cooldown × 2^(failures − 1), up to this many seconds. The count resets on the first success.' },
+  { name: 'auto_resume_suspended', label: 'Auto-resume suspended keys', type: 'checkbox',
+    hint: 'Keys the gateway suspended after the provider refused them (401/403) are re-tested in the background and resumed when they are accepted again.' },
+  { name: 'auto_resume_interval_seconds', label: 'Auto-resume check every (s)', type: 'number', min: 30, max: 86400, step: 1,
+    hint: 'How often the suspended keys are re-tested.' },
 ];
 
 const NUMBER_FORMAT = new Intl.NumberFormat();
@@ -72,17 +100,24 @@ const DEFAULT_ENDPOINTS = {
 };
 const KEY_STATES = ['active', 'exhausted', 'cooldown', 'suspended'];
 
+/* The Keys table: the key's settings and its live utilization on one row.
+   `optional` columns show only when the gateway reports the field. */
 const POOL_KEY_COLUMNS = [
   { key: 'name', label: 'Name' },
   { key: 'provider', label: 'Provider' },
   { key: 'models', label: 'Models' },
-  { key: 'key_hint', label: 'Key hint' },
-  { key: 'state', label: 'State' },
+  { key: 'state', label: 'Status' },
+  { key: 'priority', label: 'Priority', numeric: true, optional: true,
+    title: 'Lower is tried first under the priority strategy' },
+  { key: 'weight', label: 'Weight', numeric: true, optional: true,
+    title: 'Share of traffic under the weighted strategy' },
+  { key: 'used', label: 'Requests this period', numeric: true },
+  { key: 'tokens_used', label: 'Tokens this period', numeric: true },
+  { key: 'provider_limits', label: 'Provider limits', unsortable: true,
+    title: 'Rate-limit headroom the provider reported on this key’s last request' },
+  { key: 'next_reset_at', label: 'Renews in', date: true,
+    title: 'When this key’s own request and token budgets start again' },
   { key: 'supermode', label: 'Supermode' },
-  { key: 'daily_cap', label: 'Request cap', numeric: true },
-  { key: 'token_cap', label: 'Token cap', numeric: true },
-  { key: 'next_reset_at', label: 'Next reset', date: true },
-  { key: 'last_modified_by', label: 'Last modified by' },
 ];
 
 const SECTIONS = [
@@ -105,22 +140,25 @@ const SECTIONS = [
     render: renderSupermode,
   },
   {
-    id: 'pool-keys',
-    label: 'Pool Keys',
-    endpoints: ['/v1/operator/pool/keys'],
-    render: renderPoolKeys,
+    id: 'keys',
+    label: 'Keys',
+    endpoints: ['/v1/operator/pool/keys', '/v1/operator/pool/utilization', '/v1/operator/pool/failover-events', '/v1/operator/pool/groups'],
+    render: renderKeys,
+    /* #/keys/<id> opens that key's drawer over the page. */
+    drawer: (id) => openKeyDrawer(id),
   },
   {
-    id: 'utilization-failover',
-    label: 'Utilization & Failover',
-    endpoints: ['/v1/operator/pool/utilization', '/v1/operator/pool/failover-events'],
-    render: renderHealth,
+    id: 'models',
+    label: 'Models',
+    endpoints: ['/v1/operator/pool/models'],
+    render: renderModels,
   },
   {
     id: 'users',
     label: 'Users',
     endpoints: ['/operator/v1/accounts'],
     render: renderUsers,
+    drawer: (id) => openUserDrawer(id),
   },
   {
     id: 'usage',
@@ -181,7 +219,7 @@ const SECTIONS = [
 /* Sidebar grouping by theme; every section id appears exactly once. */
 const NAV_GROUPS = [
   { title: 'Monitoring', ids: ['overview', 'live', 'supermode', 'performance', 'alerts'] },
-  { title: 'Key pool', ids: ['pool-keys', 'utilization-failover'] },
+  { title: 'Key pool', ids: ['keys', 'models'] },
   { title: 'Users', ids: ['users', 'sessions'] },
   { title: 'Activity & costs', ids: ['usage', 'requests', 'costs'] },
   { title: 'Administration', ids: ['audit', 'system', 'configuration'] },
@@ -194,8 +232,8 @@ const NAV_ICONS = {
   supermode: [['path', {d: 'M13 2 4 14h7l-1 8 9-12h-7z'}]],
   live: [['circle', {cx: '12', cy: '12', r: '2'}], ['path', {d: 'M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19 5a10 10 0 0 1 0 14M5 19a10 10 0 0 1 0-14'}]],
   alerts: [['path', {d: 'M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'}], ['path', {d: 'M10.3 21a1.94 1.94 0 0 0 3.4 0'}]],
-  'pool-keys': [['circle', {cx: '7.5', cy: '15.5', r: '4.5'}], ['path', {d: 'm10.7 12.3 9.8-9.8M16 7l3 3M14 9l2 2'}]],
-  'utilization-failover': [['path', {d: 'M3 3v18h18'}], ['path', {d: 'M7 15v3M12 10v8M17 6v12'}]],
+  models: [['path', {d: 'M12 3 3 7.5 12 12l9-4.5z'}], ['path', {d: 'm3 12 9 4.5 9-4.5M3 16.5 12 21l9-4.5'}]],
+  keys: [['circle', {cx: '7.5', cy: '15.5', r: '4.5'}], ['path', {d: 'm10.7 12.3 9.8-9.8M16 7l3 3M14 9l2 2'}]],
   users: [['circle', {cx: '9', cy: '8', r: '4'}], ['path', {d: 'M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1'}], ['path', {d: 'M16 4.2a4 4 0 0 1 0 7.6M22 21v-1a6 6 0 0 0-4-5.6'}]],
   sessions: [['rect', {x: '3', y: '4', width: '18', height: '12', rx: '2'}], ['path', {d: 'M8 20h8M12 16v4'}]],
   usage: [['path', {d: 'M21 12A9 9 0 1 1 12 3v9z'}], ['path', {d: 'M15 3.5A9 9 0 0 1 20.5 9H15z'}]],
@@ -213,6 +251,13 @@ const UI_ICONS = {
   close: [['path', {d: 'M6 6l12 12M18 6 6 18'}]],
   sun: [['circle', {cx: '12', cy: '12', r: '4'}], ['path', {d: 'M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4'}]],
   moon: [['path', {d: 'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z'}]],
+  copy: [['rect', {x: '9', y: '9', width: '12', height: '12', rx: '2'}], ['path', {d: 'M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1'}]],
+};
+
+/* Old addresses of pages that were merged, so bookmarks keep working. */
+const ROUTE_ALIASES = {
+  'pool-keys': 'keys',
+  'utilization-failover': 'keys',
 };
 
 function navIcon(id) {
@@ -262,6 +307,34 @@ const els = {
 
 /* The credential stopped working mid-session — every section unwinds on this. */
 class SignedOut extends Error {}
+
+/* A newer load of the same view started: this one's answer is dropped unseen. */
+class Superseded extends Error {}
+
+/* Nothing for the operator to read: signed out, or an answer nobody waits for. */
+function ignorable(err) {
+  return err instanceof SignedOut || err instanceof Superseded;
+}
+
+/* Latest wins. Every view that reloads when a filter changes runs its load
+   through one of these, so a slow answer to an old filter can never land over
+   the answer to the new one (or put its error under the new label). */
+function latestOnly() {
+  let ticket = 0;
+  return async (work) => {
+    const mine = ++ticket;
+    let result;
+    try {
+      result = await work();
+    } catch (err) {
+      throw mine === ticket || err instanceof SignedOut ? err : new Superseded();
+    }
+    if (mine !== ticket) {
+      throw new Superseded();
+    }
+    return result;
+  };
+}
 
 /* The API refused a request the operator should see explained. */
 class RequestFailed extends Error {
@@ -431,6 +504,60 @@ function button(label, className, onClick) {
   return node;
 }
 
+/* A key or a user named anywhere opens its drawer over the current page. */
+function entityLink(label, title, onOpen) {
+  const link = el('button', 'entity-link', label);
+  link.type = 'button';
+  if (title) {
+    link.title = title;
+  }
+  link.addEventListener('click', (event) => {
+    event.stopPropagation();
+    onOpen();
+  });
+  return link;
+}
+
+function keyLink(id, label) {
+  if (!id) {
+    return el('span', null, label || '—');
+  }
+  return entityLink(label || shortId(id), 'Key ' + id + '. Click for its details.', () => openKeyDrawer(id));
+}
+
+function userLink(id, label) {
+  if (!id) {
+    return el('span', null, label || '—');
+  }
+  return entityLink(label || accountLabel(id), 'User ' + id + '. Click for their details.', () => openUserDrawer(id));
+}
+
+/* Copies `text` (a string, or a function that returns one) to the clipboard. */
+function copyButton(text, title, className = 'copy-button') {
+  const node = el('button', className, 'Copy');
+  node.type = 'button';
+  node.title = title || 'Copy';
+  node.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!navigator.clipboard) {
+      node.textContent = 'Copy unavailable';
+      return;
+    }
+    navigator.clipboard.writeText(typeof text === 'function' ? text() : text).then(
+      () => {
+        node.textContent = 'Copied';
+        setTimeout(() => {
+          node.textContent = 'Copy';
+        }, 1200);
+      },
+      () => {
+        node.textContent = 'Copy failed';
+      }
+    );
+  });
+  return node;
+}
+
 function refreshButton(onClick, label = 'Refresh') {
   const node = button(label, 'ghost', onClick);
   node.prepend(uiIcon('refresh', 15));
@@ -467,6 +594,9 @@ function mountPage(view, { title, description, status, actions = [], tools = [],
     head.append(toolbar);
   }
   head.append(actionBar);
+
+  /* "Updated 12s ago": kept current by the shell's one-second tick. */
+  titleBlock.append(currentPage.updatedNode);
 
   const parts = [head];
   const body = el('div', 'page-body');
@@ -559,6 +689,78 @@ els.modal.addEventListener('close', () => els.modal.replaceChildren());
 
 /* An in-page replacement for window.confirm: resolves true only on the explicit
    confirm button, false on Cancel, the close button or Escape. */
+/* -- copying provider keys back out (PALIMPSEST_ALLOW_KEY_REVEAL) ------------- */
+
+const EXPORT_KEYS_PATH = '/v1/operator/pool/export-keys';
+
+function exportKeysButton() {
+  const exportButton = button('Export keys', 'ghost', () => exportProviderKeys(poolKeys.panel));
+  exportButton.title = 'Download every provider key and its settings (needs PALIMPSEST_ALLOW_KEY_REVEAL=true)';
+  return exportButton;
+}
+
+function revealKeyPath(id) {
+  return POOL_KEYS_PATH + '/' + encodeURIComponent(id) + '/reveal';
+}
+
+/* The key goes straight to the clipboard and is never drawn on the page. The
+   Clipboard API needs a secure origin (https or localhost); elsewhere an
+   off-screen text box and the copy command do it. */
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const box = el('textarea');
+  box.value = text;
+  box.setAttribute('readonly', '');
+  box.style.position = 'fixed';
+  box.style.left = '-9999px';
+  document.body.append(box);
+  box.select();
+  const copied = document.execCommand('copy');
+  box.remove();
+  if (!copied) {
+    throw new Error('The browser refused to copy. Try again from https or localhost.');
+  }
+}
+
+function copyProviderKey(record, status) {
+  status.run(
+    async () => {
+      const body = await apiFetch(revealKeyPath(record.id), { method: 'POST' });
+      await copyText(body.key);
+    },
+    () => status.report('Key of ' + keyName(record) + ' copied to the clipboard. The copy is in the audit log.', 'ok')
+  );
+}
+
+async function exportProviderKeys(status) {
+  const go = await confirmAction({
+    title: 'Export every provider key?',
+    message:
+      'This downloads a file with all your provider keys in plain text, plus their settings. Anyone with the file can use the keys. Keep it somewhere safe and delete it when you are done. The export is recorded in the audit log.',
+    confirmLabel: 'Download keys',
+  });
+  if (!go) {
+    return;
+  }
+  status.run(
+    async () => {
+      const blob = await apiFetch(EXPORT_KEYS_PATH, { method: 'POST', blob: true });
+      const url = URL.createObjectURL(blob);
+      const link = el('a');
+      link.href = url;
+      link.download = 'palimpsest-keys-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    },
+    () => status.report('Keys exported. The file holds them in plain text: keep it safe.', 'ok')
+  );
+}
+
 function confirmAction({ title, message, confirmLabel }) {
   return new Promise((resolve) => {
     let settled = false;
@@ -748,28 +950,330 @@ function renderPlaceholder(section) {
   els.view.replaceChildren(heading, note, endpoints);
 }
 
+/* -- page lifecycle and live refresh -------------------------------------------
+ *
+ * One page is mounted at a time. Its section may declare (`auto` in SECTIONS, or
+ * by calling registerPage while it renders) a `refresh` that reloads its data
+ * quietly, a timer `intervalMs`, the change-feed `changes` (action prefixes)
+ * that make it stale, and a `dispose` for anything it started. Leaving the page
+ * disposes it.
+ *
+ * The shell polls the operator change feed every few seconds: when another
+ * operator, or this one in another tab, changes something the page shows, the
+ * page refreshes itself. Changes the gateway makes on its own (a key cooling
+ * down) are not in the feed; the slow per-page timer picks those up. Nothing
+ * refreshes while a dialog is open, a form on the page has unsaved edits, or the
+ * tab is hidden; filters, paging, folded groups and the scroll position stay.
+ */
+
+const AUTO_REFRESH_MS = 15000;
+const CHANGES_POLL_MS = 3000;
+
+function newPageState(id) {
+  const updatedNode = el('span', 'page-updated');
+  updatedNode.hidden = true;
+  return {
+    id,
+    refresh: null,
+    intervalMs: 0,
+    changes: null,
+    dispose: null,
+    updatedAt: Date.now(),
+    updatedNode,
+    busy: false,
+    pending: false,
+    dirty: false,
+  };
+}
+
+let currentPage = newPageState(null);
+
+/* Called by a section while it renders, to add to or override its declaration. */
+function registerPage(options) {
+  Object.assign(currentPage, options);
+}
+
+function disposePage() {
+  const page = currentPage;
+  if (page.dispose) {
+    try {
+      page.dispose();
+    } catch (err) {
+      /* A page that fails to clean up must not block the next one. */
+    }
+  }
+  page.refresh = null;
+  page.dispose = null;
+}
+
+/* Marks the data shown as fresh, for the "Updated … ago" line. */
+function markUpdated() {
+  currentPage.updatedAt = Date.now();
+  paintUpdated();
+}
+
+function paintUpdated() {
+  const page = currentPage;
+  const node = page.updatedNode;
+  if (!page.refresh) {
+    node.hidden = true;
+    return;
+  }
+  node.hidden = false;
+  const age = Math.max(0, Math.round((Date.now() - page.updatedAt) / 1000));
+  const parts = [age < 2 ? 'Updated just now' : 'Updated ' + humanizeSeconds(age) + ' ago'];
+  if (page.busy) {
+    parts[0] = 'Updating…';
+  } else if (page.dirty) {
+    parts.push('auto-refresh paused while you edit');
+  } else if (page.intervalMs) {
+    parts.push('refreshes every ' + humanizeSeconds(page.intervalMs / 1000));
+  } else {
+    parts.push('refreshes on changes');
+  }
+  node.textContent = parts.join(' · ');
+}
+
+/* A refresh never lands under an open dialog or over unsaved edits. */
+function canAutoRefresh() {
+  return !document.hidden && !els.modal.open && !currentPage.dirty && !els.app.hidden;
+}
+
+function scrollers() {
+  return [...els.view.querySelectorAll('.page-body, .table-wrap, .table-scroll')];
+}
+
+async function refreshPage() {
+  const page = currentPage;
+  if (!page.refresh) {
+    return;
+  }
+  if (page.busy || !canAutoRefresh()) {
+    page.pending = true;
+    return;
+  }
+  page.busy = true;
+  page.pending = false;
+  paintUpdated();
+  /* A redraw replaces the tables; put every scrolled box back where it was. */
+  const scrolled = scrollers().map((node) => [node.className, node.scrollTop, node.scrollLeft]);
+  try {
+    await page.refresh();
+    if (page === currentPage) {
+      page.updatedAt = Date.now();
+      const now = scrollers();
+      scrolled.forEach(([className, top, left], index) => {
+        const node = now[index];
+        if (node && node.className === className) {
+          node.scrollTop = top;
+          node.scrollLeft = left;
+        }
+      });
+    }
+  } catch (err) {
+    /* A page's refresh reports its own errors; a failed one keeps what it shows. */
+  } finally {
+    page.busy = false;
+    if (page === currentPage) {
+      paintUpdated();
+    }
+  }
+}
+
+/* Unsaved edits: typing in any form on the page holds the auto-refresh until
+   that form is saved or the page is left. */
+els.view.addEventListener('input', (event) => {
+  if (event.target.closest && event.target.closest('form')) {
+    currentPage.dirty = true;
+  }
+});
+els.view.addEventListener('submit', () => {
+  currentPage.dirty = false;
+}, true);
+
+/* -- the change feed ---------------------------------------------------------- */
+
+const changeFeed = { cursor: null, polledAt: 0, busy: false, off: false };
+
+function changeMatches(change, prefixes) {
+  return prefixes.some((prefix) => prefix === '*' || String(change.action || '').startsWith(prefix));
+}
+
+async function pollChanges() {
+  if (changeFeed.busy || changeFeed.off || els.app.hidden || document.hidden) {
+    return;
+  }
+  changeFeed.busy = true;
+  changeFeed.polledAt = Date.now();
+  try {
+    const query = changeFeed.cursor ? '?after=' + encodeURIComponent(changeFeed.cursor) : '';
+    const body = await apiFetch(CHANGES_PATH + query);
+    const changes = changeFeed.cursor ? body.changes || [] : [];
+    changeFeed.cursor = body.cursor || changeFeed.cursor;
+    if (changes.length) {
+      onChanges(changes);
+    }
+  } catch (err) {
+    /* An older gateway has no feed: stop asking; the timers still refresh. */
+    if (err instanceof RequestFailed && (err.status === 404 || err.status === 405)) {
+      changeFeed.off = true;
+    }
+  } finally {
+    changeFeed.busy = false;
+  }
+}
+
+function onChanges(changes) {
+  const page = currentPage;
+  if (page.refresh && page.changes && changes.some((change) => changeMatches(change, page.changes))) {
+    refreshPage();
+  }
+  if (typeof drawerChanged === 'function') {
+    drawerChanged(changes);
+  }
+  if (changes.some((change) => /^(alerts|pool_key|pool_model|account|config)/.test(String(change.action)))) {
+    alertBadge.at = 0;
+  }
+}
+
+/* One tick a second: countdowns, the "updated" line, timers and the feed. */
+function shellTick() {
+  if (els.app.hidden) {
+    return;
+  }
+  tickCountdowns();
+  paintUpdated();
+  if (document.hidden) {
+    return;
+  }
+  const page = currentPage;
+  if (page.refresh && !page.busy) {
+    const due = page.intervalMs && Date.now() - page.updatedAt >= page.intervalMs;
+    if (due || (page.pending && canAutoRefresh())) {
+      refreshPage();
+    }
+  }
+  if (typeof drawerTick === 'function') {
+    drawerTick(false);
+  }
+  if (Date.now() - changeFeed.polledAt >= CHANGES_POLL_MS) {
+    pollChanges();
+    refreshAlertBadge();
+  }
+}
+
+setInterval(shellTick, 1000);
+
+/* Back on the tab: show what changed while it was hidden, at once. */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || els.app.hidden) {
+    return;
+  }
+  pollChanges();
+  if (currentPage.refresh) {
+    refreshPage();
+  }
+  if (typeof drawerTick === 'function') {
+    drawerTick(true);
+  }
+});
+
+/* -- countdowns ---------------------------------------------------------------- */
+
+/* Remaining time, to the second under an hour so the cells visibly tick. */
+function countdownText(seconds) {
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 3600) {
+    const minutes = Math.floor(total / 60);
+    return minutes ? minutes + 'm ' + String(total % 60).padStart(2, '0') + 's' : total + 's';
+  }
+  return humanizeSeconds(total);
+}
+
+const countdownRenderers = new WeakMap();
+
+/* A node whose text counts down to `deadlineMs`; `render(secondsLeft)` writes it. */
+function countdownNode(tag, className, deadlineMs, render) {
+  const node = el(tag, (className ? className + ' ' : '') + 'js-countdown');
+  const paint = () => render(Math.max(0, (deadlineMs - Date.now()) / 1000));
+  countdownRenderers.set(node, paint);
+  node.textContent = paint();
+  return node;
+}
+
+function tickCountdowns() {
+  for (const node of document.querySelectorAll('.js-countdown')) {
+    const paint = countdownRenderers.get(node);
+    if (paint) {
+      node.textContent = paint();
+    }
+  }
+}
+
+/* -- routes ------------------------------------------------------------------- */
+
+/* "#/keys/<id>" is { id: 'keys', param: '<id>' }; an old address maps to its new page. */
+function parseRoute() {
+  const raw = window.location.hash.replace(/^#\/?/, '');
+  const slash = raw.indexOf('/');
+  const head = slash === -1 ? raw : raw.slice(0, slash);
+  let param = slash === -1 ? '' : raw.slice(slash + 1);
+  try {
+    param = decodeURIComponent(param);
+  } catch (err) {
+    param = '';
+  }
+  return { id: ROUTE_ALIASES[head] || head, param, alias: head in ROUTE_ALIASES };
+}
+
 function renderRoute() {
   /* A hash change while signed out (logout itself sets one) must not mount a
      section: it would call the API without a key and report a revoked one. */
   if (els.app.hidden) {
     return;
   }
-  const id = window.location.hash.replace(/^#\/?/, '');
-  const section = SECTIONS.find((candidate) => candidate.id === id) || SECTIONS[0];
+  const route = parseRoute();
+  const section = SECTIONS.find((candidate) => candidate.id === route.id) || SECTIONS[0];
+  if (route.alias) {
+    history.replaceState(null, '', '#/' + section.id);
+  }
+  /* Only the drawer part of the address changed: keep the page as it is. */
+  if (currentPage.id === section.id && els.view.childElementCount && section.drawer) {
+    if (route.param) {
+      section.drawer(route.param);
+    } else {
+      closeDrawer({ keepHash: true });
+    }
+    return;
+  }
+  disposePage();
+  closeDrawer({ keepHash: true });
   renderNav(section.id);
   closeModal();
+  currentPage = newPageState(section.id);
+  if (section.auto) {
+    registerPage(section.auto());
+  }
   if (section.render) {
     section.render(els.view);
   } else {
     renderPlaceholder(section);
   }
+  paintUpdated();
   els.view.focus();
   refreshAlertBadge();
+  if (route.param && section.drawer) {
+    section.drawer(route.param);
+  }
 }
 
 function showLogin(message) {
   /* Drop the rendered section and any open dialog: they may hold a one-time key
      or pool data. */
+  disposePage();
+  currentPage = newPageState(null);
+  changeFeed.cursor = null;
+  closeDrawer({ keepHash: true });
   closeModal();
   els.view.replaceChildren();
   els.app.hidden = true;
@@ -833,6 +1337,10 @@ window.addEventListener('hashchange', renderRoute);
 
 const poolKeys = {
   records: [],
+  /* The list answered at least once (an empty pool is not "not loaded"). */
+  loaded: false,
+  refreshFailed: false,
+  group: 'provider',
   filters: { state: '', provider: '', query: '' },
   sort: { column: 'id', ascending: true },
   pager: newPager(),
@@ -849,7 +1357,14 @@ function formatDate(value) {
 }
 
 function recordValue(column, record) {
-  return column.key === 'name' ? keyName(record) : record[column.key];
+  if (column.key === 'name') {
+    return keyName(record);
+  }
+  if (column.key === 'used' || column.key === 'tokens_used') {
+    const util = keyUtil(record);
+    return util ? util[column.key] : null;
+  }
+  return record[column.key];
 }
 
 function hostOf(url) {
@@ -958,7 +1473,7 @@ function createStatus() {
       } catch (err) {
         /* Signing out has already replaced the screen; anything else is the
            operator's to read. */
-        if (!(err instanceof SignedOut)) {
+        if (!ignorable(err)) {
           // Some messages already name their field ("base_url must not ..."): say it once.
           const named = err.param && !err.message.startsWith(err.param);
           this.report(named ? err.param + ': ' + err.message : err.message, 'error');
@@ -982,59 +1497,95 @@ function replaceRecord(record) {
   }
 }
 
+/* Where a key action reports: the open key drawer if it shows that key, else the
+   Keys page, else nowhere (the action's own dialog already said it). */
+function keyReport(message, kind, keyId) {
+  if (typeof drawerReport === 'function' && drawerReport('key', keyId, message, kind)) {
+    return;
+  }
+  if (poolKeys.panel && currentPage.id === 'keys') {
+    poolKeys.panel.report(message, kind);
+  }
+}
+
+/* After any change to a key: redraw what is cached at once, then reload the list
+   and its utilization quietly (a change can move other rows too: shared models,
+   synced limits), and the drawer. */
+async function afterKeyChange() {
+  if (currentPage.id === 'keys') {
+    drawPoolKeysTable();
+    await loadKeysPage({ quiet: true });
+  }
+  if (typeof refreshDrawer === 'function') {
+    refreshDrawer();
+  }
+}
+
 /* A 404 means the key is already gone (removed elsewhere): refetch quietly so the
    stale row disappears, without overwriting the error the operator needs to read. */
 async function afterKeyActionError(err) {
   if (err.status === 404) {
-    try {
-      poolKeys.records = await apiFetch(POOL_KEYS_PATH);
-    } catch (refreshErr) {
-      /* The action's own error is already on screen. */
-    }
+    await afterKeyChange();
+  } else if (currentPage.id === 'keys') {
+    drawPoolKeysTable();
   }
-  drawPoolKeysTable();
+}
+
+function setKeySuspended(record, suspend, status) {
+  return status.run(
+    async () => {
+      const updated = await apiFetch(keyActionPath(record.id, suspend ? '/suspend' : '/resume'), { method: 'POST' });
+      replaceRecord(updated);
+      status.report(keyName(record) + (suspend ? ' suspended.' : ' resumed.'), 'ok');
+      return updated;
+    },
+    afterKeyChange,
+    afterKeyActionError
+  );
+}
+
+async function removeKey(record, status) {
+  const confirmed = await confirmAction({
+    title: 'Remove ' + keyName(record) + '?',
+    message: 'The key leaves the pool at once and its counters are deleted. This cannot be undone.',
+    confirmLabel: 'Remove key',
+  });
+  if (!confirmed) {
+    return;
+  }
+  await status.run(
+    async () => {
+      await apiFetch(keyActionPath(record.id, ''), { method: 'DELETE' });
+      poolKeys.records = poolKeys.records.filter((entry) => entry.id !== record.id);
+      if (typeof closeDrawerFor === 'function') {
+        closeDrawerFor('key', record.id);
+      }
+      keyReport(keyName(record) + ' removed.', 'ok');
+    },
+    afterKeyChange,
+    afterKeyActionError
+  );
 }
 
 /* Row actions are the same small buttons on every table: the state toggle first,
-   then the details, and the destructive action last. */
+   then the details, and the destructive action last. A click on the row itself
+   opens the key's drawer; these buttons do not. */
 function rowActionCell(record) {
   const cell = el('td', 'row-actions');
+  cell.addEventListener('click', (event) => event.stopPropagation());
   const suspended = record.state === 'suspended';
 
   const toggle = button(suspended ? 'Resume' : 'Suspend', 'ghost btn-sm', () =>
-    poolKeys.panel.run(async () => {
-      const updated = await apiFetch(
-        keyActionPath(record.id, suspended ? '/resume' : '/suspend'),
-        { method: 'POST' }
-      );
-      replaceRecord(updated);
-      poolKeys.panel.report(keyName(record) + (suspended ? ' resumed.' : ' suspended.'), 'ok');
-    }, drawPoolKeysTable, afterKeyActionError)
+    setKeySuspended(record, !suspended, poolKeys.panel)
   );
   toggle.title = suspended ? 'Return this key to rotation' : 'Take this key out of rotation';
 
-  const edit = button('Edit', 'ghost btn-sm', () => showEditKey(record));
-  const limits = button('Limits', 'ghost btn-sm', () => showProviderLimits(record));
+  const edit = button('Edit', 'ghost btn-sm', () => openKeyDrawer(record.id, 'settings'));
   const test = button('Test', 'ghost btn-sm', () => showTestKey(record));
   test.title = 'Send one tiny request through this key to check it answers';
+  const remove = button('Remove', 'ghost btn-sm danger', () => removeKey(record, poolKeys.panel));
 
-  const remove = button('Remove', 'ghost btn-sm danger', async () => {
-    const confirmed = await confirmAction({
-      title: 'Remove ' + keyName(record) + '?',
-      message: 'The key leaves the pool at once and its counters are deleted. This cannot be undone.',
-      confirmLabel: 'Remove key',
-    });
-    if (!confirmed) {
-      return;
-    }
-    poolKeys.panel.run(async () => {
-      await apiFetch(keyActionPath(record.id, ''), { method: 'DELETE' });
-      poolKeys.records = poolKeys.records.filter((entry) => entry.id !== record.id);
-      poolKeys.panel.report(keyName(record) + ' removed.', 'ok');
-    }, drawPoolKeysTable, afterKeyActionError);
-  });
-
-  cell.append(toggle, edit, test, limits, remove);
+  cell.append(toggle, edit, test, remove);
   return cell;
 }
 
@@ -1099,18 +1650,26 @@ function scheduleButtons(resetAtInput) {
   return row;
 }
 
-/* Edit a key in place: name, models and the budgets, and when its counters renew. The
-   provider and the key itself are fixed at creation. */
-function showEditKey(record) {
-  openModal({
-    title: 'Edit ' + keyName(record),
-    content: (modal) => buildEditForm(record, modal),
-    primary: { label: 'Save changes', formId: 'edit-key-form' },
-    wide: true,
-  });
+/* Edit a key in place: name, models, routing and the budgets, and when its
+   counters renew. The provider and the key itself are fixed at creation. Drawn in
+   the key drawer's Settings tab; `handle` is { status, primaryButton }, and
+   `onSaved(updated)` runs after a successful save. */
+function numberInput(value, min, max, placeholder) {
+  const input = el('input');
+  input.type = 'number';
+  input.min = String(min);
+  if (max !== undefined) {
+    input.max = String(max);
+  }
+  input.step = '1';
+  if (placeholder) {
+    input.placeholder = placeholder;
+  }
+  input.value = value === null || value === undefined ? '' : String(value);
+  return input;
 }
 
-function buildEditForm(record, modal) {
+function buildEditForm(record, handle, onSaved) {
   const form = el('form', 'form-grid');
   form.id = 'edit-key-form';
   form.noValidate = true;
@@ -1127,27 +1686,20 @@ function buildEditForm(record, modal) {
   models.required = true;
   models.placeholder = 'gpt-4o-mini, gpt-4o';
 
-  const cap = el('input');
-  cap.type = 'number';
-  cap.min = '0';
-  cap.placeholder = 'unlimited';
-  cap.value = record.daily_cap === null || record.daily_cap === undefined ? '' : String(record.daily_cap);
+  const cap = numberInput(record.daily_cap, 0, undefined, 'unlimited');
+  const tokens = numberInput(record.token_cap, 1, undefined, 'unlimited');
 
-  const tokens = el('input');
-  tokens.type = 'number';
-  tokens.min = '1';
-  tokens.placeholder = 'unlimited';
-  tokens.value = record.token_cap === null || record.token_cap === undefined ? '' : String(record.token_cap);
+  /* Routing fields appear when the gateway reports them on the key. */
+  const hasPriority = record.priority !== undefined;
+  const hasWeight = record.weight !== undefined;
+  const priority = numberInput(hasPriority ? record.priority : 100, 0, 1000);
+  const weight = numberInput(hasWeight ? record.weight : 1, 1, 100);
 
   const resetAt = el('input');
   resetAt.type = 'datetime-local';
   resetAt.value = toLocalInput(record.next_reset_at);
   const resetAtStart = resetAt.value;
-  const period = el('input');
-  period.type = 'number';
-  period.min = '1';
-  period.max = '720';
-  period.value = String(record.reset_period_hours || 24);
+  const period = numberInput(record.reset_period_hours || 24, 1, 720);
   /* Only what the operator actually changed is sent, so opening the form and saving
      never moves a key's schedule by accident. */
   const resetChanges = () => {
@@ -1157,6 +1709,16 @@ function buildEditForm(record, modal) {
     }
     if (period.value !== '' && Number(period.value) !== record.reset_period_hours) {
       changes.reset_period_hours = Number(period.value);
+    }
+    return changes;
+  };
+  const routingChanges = () => {
+    const changes = {};
+    if (hasPriority && priority.value !== '' && Number(priority.value) !== record.priority) {
+      changes.priority = Number(priority.value);
+    }
+    if (hasWeight && weight.value !== '' && Number(weight.value) !== record.weight) {
+      changes.weight = Number(weight.value);
     }
     return changes;
   };
@@ -1171,11 +1733,24 @@ function buildEditForm(record, modal) {
   supermode.type = 'checkbox';
   supermode.checked = record.supermode !== false;
 
+  const routing = [];
+  if (hasPriority) {
+    const field = labelled('Priority (0–1000, lower is tried first)', priority);
+    field.append(el('span', 'field-hint', 'Used by the priority strategy and by group members of equal rank. Default 100.'));
+    routing.push(field);
+  }
+  if (hasWeight) {
+    const field = labelled('Weight (1–100)', weight);
+    field.append(el('span', 'field-hint', 'Share of traffic under the weighted strategy, relative to the other keys.'));
+    routing.push(field);
+  }
+
   form.append(
     labelled('Name (empty = provider and key hint)', name),
     ...(BASE_URL_PROVIDERS.includes(record.provider) ? [baseUrl.node] : []),
     labelled('Models (comma separated)', models),
     picker,
+    ...routing,
     labelled('Daily cap (empty = unlimited)', cap),
     labelled('Token cap per window (empty = unlimited)', tokens),
     labelled('Next reset (your local time)', resetAt),
@@ -1187,26 +1762,28 @@ function buildEditForm(record, modal) {
     event.preventDefault();
     const list = models.value.split(',').map((model) => model.trim()).filter(Boolean);
     if (!list.length) {
-      modal.status.report('Enter at least one model.', 'error');
+      handle.status.report('Enter at least one model.', 'error');
       return;
     }
     const capText = cap.value.trim();
     if (record.provider === 'custom' && !baseUrl.value()) {
-      modal.status.report('A custom key needs its base URL.', 'error');
+      handle.status.report('A custom key needs its base URL.', 'error');
       baseUrl.input.focus();
       return;
     }
     // Sent only when changed, like the schedule: the key's own list of models is
     // fetched from the endpoint it is saved with.
     const baseUrlChanged = baseUrl.value() !== (record.base_url || '');
-    modal.primaryButton.disabled = true;
-    modal.status.run(
+    const modelsChanged = list.join('\n') !== (record.models || []).join('\n');
+    handle.primaryButton.disabled = true;
+    handle.status.run(
       async () => {
         const updated = await apiFetch(keyActionPath(record.id, ''), {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...resetChanges(),
+            ...routingChanges(),
             ...(baseUrlChanged ? { base_url: baseUrl.value() || null } : {}),
             label: name.value.trim() === '' ? null : name.value.trim(),
             models: list,
@@ -1216,13 +1793,20 @@ function buildEditForm(record, modal) {
           }),
         });
         replaceRecord(updated);
-        closeModal();
-        poolKeys.panel.report(keyName(updated) + ' updated. It applies from the next request.', 'ok');
+        handle.status.report(keyName(updated) + ' updated. It applies from the next request.', 'ok');
+        return { updated, modelsChanged };
       },
-      drawPoolKeysTable
+      async ({ updated }) => {
+        /* With "share models by provider" on, saving one key's models rewrites every
+           key of its provider: the whole list is reloaded, not just this row. */
+        if (onSaved) {
+          await onSaved(updated);
+        }
+        await afterKeyChange();
+      }
     ).finally(() => {
-      if (modal.primaryButton) {
-        modal.primaryButton.disabled = false;
+      if (handle.primaryButton) {
+        handle.primaryButton.disabled = false;
       }
     });
   });
@@ -1378,7 +1962,7 @@ function showTestKey(record) {
     if (!confirmed) {
       return;
     }
-    poolKeys.panel.run(async () => {
+    keyActionStatus(record.id).run(async () => {
       const updated = await apiFetch(keyActionPath(record.id, ''), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -1386,8 +1970,8 @@ function showTestKey(record) {
       });
       replaceRecord(updated);
       closeModal();
-      poolKeys.panel.report(keyName(updated) + ' now serves ' + working.length + ' working model(s).', 'ok');
-    }, drawPoolKeysTable, afterKeyActionError);
+      keyReport(keyName(updated) + ' now serves ' + working.length + ' working model(s).', 'ok', record.id);
+    }, afterKeyChange, afterKeyActionError);
   };
 
   const runAll = () => {
@@ -1471,7 +2055,9 @@ function syncNote(sync) {
   return null;
 }
 
-function drawProviderLimits(record, info, sync) {
+/* What the provider reports about a key's limits, read-only. Syncing the local
+   cap and used count from it writes to the key, so it is its own explicit button. */
+function providerLimitsContent(record, info, sync, handle) {
   const columns = [
     { label: 'Field', cell: (row) => row.name },
     { label: 'Value', cell: (row) => row.value },
@@ -1495,10 +2081,34 @@ function drawProviderLimits(record, info, sync) {
       );
     }
     parts.push(dataTable(columns, limitRows(info.live), 'The provider returned nothing.'));
+    if (info.live_supported) {
+      const syncNow = button('Sync now', 'ghost', () => {
+        syncNow.disabled = true;
+        handle.status
+          .run(
+            () => apiFetch(keyActionPath(record.id, '/sync-limits'), { method: 'POST' }),
+            async (result) => {
+              handle.status.report('', 'ok');
+              handle.body.replaceChildren(...providerLimitsContent(record, info, result, handle));
+              if (result && result.applied) {
+                await afterKeyChange();
+              }
+            }
+          )
+          .finally(() => {
+            syncNow.disabled = false;
+          });
+      });
+      syncNow.title = 'Copy the provider’s cap and used count onto this key (writes to the key)';
+      parts.push(
+        el('p', 'note', 'Sync now copies the cap and used count the provider reports onto this key’s own counters.'),
+        syncNow
+      );
+    }
   } else if (info.live_error) {
     parts.push(el('p', 'note', info.live_error));
   } else {
-    parts.push(el('p', 'note', 'This provider has no endpoint that reports a key\u2019s limits.'));
+    parts.push(el('p', 'note', 'This provider has no endpoint that reports a key’s limits.'));
   }
 
   parts.push(el('h4', null, 'Seen on the last request'));
@@ -1511,48 +2121,117 @@ function drawProviderLimits(record, info, sync) {
         'this key serves, if the provider sends them.')
     );
   }
-  openModal({
+  return parts;
+}
+
+/* Read-only: asks the provider and shows the answer. Nothing is written unless
+   the operator presses Sync now. */
+async function showProviderLimits(record) {
+  const handle = openModal({
     title: 'Provider limits for ' + keyName(record),
-    content: parts,
+    content: el('p', 'note', 'Asking the provider…'),
     cancelLabel: 'Close',
     wide: true,
   });
+  try {
+    const info = await apiFetch(keyActionPath(record.id, '/provider-limits'));
+    handle.body.replaceChildren(...providerLimitsContent(record, info, null, handle));
+  } catch (err) {
+    if (!ignorable(err)) {
+      handle.body.replaceChildren(el('p', 'note', 'The provider could not be asked: ' + err.message));
+    }
+  }
 }
 
-async function showProviderLimits(record) {
-  poolKeys.panel.report('Asking the provider…', 'pending');
-  poolKeys.panel.run(
-    async () => {
-      const info = await apiFetch(keyActionPath(record.id, '/provider-limits'));
-      let sync = null;
-      /* Only sync when the provider just answered: if it could not be reached a
-         second call would fail the same way, and the error is already shown. */
-      if (info.live_supported && info.live) {
-        try {
-          sync = await apiFetch(keyActionPath(record.id, '/sync-limits'), { method: 'POST' });
-        } catch (err) {
-          if (err instanceof SignedOut) {
-            throw err;
-          }
-          sync = { status: 'error', error: err.message };
-        }
-      }
-      return { info, sync };
-    },
-    async ({ info, sync }) => {
-      poolKeys.panel.report('', 'ok');
-      drawProviderLimits(record, info, sync);
-      if (sync && sync.applied) {
-        // The cap and used count changed server-side: refresh the cached rows.
-        try {
-          poolKeys.records = await apiFetch(POOL_KEYS_PATH);
-        } catch (err) {
-          /* The table keeps its previous numbers until the next refresh. */
-        }
-        drawPoolKeysTable();
-      }
-    }
+/* The utilization entry of a key, loaded with the list. */
+function keyUtil(record) {
+  return health.utilByKey.get(record.id) || null;
+}
+
+/* Optional columns show once the gateway reports the field on any key. */
+function visibleKeyColumns() {
+  return POOL_KEY_COLUMNS.filter(
+    (column) => !column.optional || poolKeys.records.some((record) => record[column.key] !== undefined)
   );
+}
+
+/* A key's state, why it is held back and when it is back (counting down). */
+function keyStatusLine(state, util) {
+  const line = el('div', 'cell-line');
+  line.append(el('span', 'badge badge--' + state, STATE_LABELS[state] || state));
+  if (!util) {
+    return line;
+  }
+  const reason = PAUSE_REASONS[util.pause_reason];
+  if (state === 'cooldown' && util._cooldownUntil) {
+    line.append(backInNode(util._cooldownUntil, reason));
+  } else if (state === 'exhausted' && util.exhausted_reset_at) {
+    line.append(backInNode(Date.parse(util.exhausted_reset_at), reason));
+  } else if (reason && state !== 'active') {
+    line.append(el('span', 'note', reason));
+  }
+  /* Per-model pauses can be long lists; they live in "Paused models" and in the drawer. */
+  const paused = (util.cooling_models || []).length;
+  if (paused) {
+    line.append(el('span', 'note', plural(paused, 'model') + ' paused'));
+  }
+  return line;
+}
+
+function keyCell(record, column, util) {
+  if (column.key === 'name') {
+    const cell = el('td', 'key-name-cell');
+    cell.append(keyLink(record.id, keyName(record)));
+    if (record.label && record.key_hint) {
+      cell.append(el('span', 'cell-id', record.key_hint));
+    }
+    return cell;
+  }
+  if (column.key === 'state') {
+    const cell = el('td');
+    cell.append(keyStatusLine(record.state, util));
+    return cell;
+  }
+  if (column.key === 'supermode') {
+    const cell = el('td');
+    const on = record.supermode !== false;
+    cell.append(el('span', 'badge badge--' + (on ? 'active' : 'suspended'), on ? 'On' : 'Off'));
+    if (!on) {
+      cell.title = 'Direct requests still use this key; supermode skips its models';
+    }
+    return cell;
+  }
+  if (column.key === 'used') {
+    return util ? budgetCell(util.used, util.daily_cap, 'requests') : cellOf(null);
+  }
+  if (column.key === 'tokens_used') {
+    return util ? budgetCell(util.tokens_used, util.token_cap, 'tokens') : cellOf(null);
+  }
+  if (column.key === 'provider_limits') {
+    return util ? providerLimitCell(util) : cellOf(null);
+  }
+  if (column.key === 'next_reset_at') {
+    return util ? renewCell(util) : cellOf(record.next_reset_at ? formatDate(record.next_reset_at) : null);
+  }
+  if (column.key === 'models') {
+    // One line: first model, "+N" for the rest, full list on hover.
+    const cell = el('td', 'models-column');
+    const list = record.models || [];
+    cell.append(el('span', 'models-text', list.length ? list[0] : '—'));
+    if (list.length > 1) {
+      cell.append(el('span', 'models-more', '+' + (list.length - 1)));
+    }
+    cell.title = list.join('\n');
+    if (list.length) {
+      cell.append(copyButton(() => list.join(', '), 'Copy all model names', 'models-copy'));
+    }
+    return cell;
+  }
+  const cell = el('td', column.numeric ? 'num' : null, formatCell(column, record));
+  if (column.key === 'provider' && record.base_url) {
+    cell.title = record.base_url;
+  }
+  return cell;
 }
 
 function drawPoolKeysTable() {
@@ -1560,7 +2239,7 @@ function drawPoolKeysTable() {
   if (!body) {
     return;
   }
-  
+
   /* Filtering and sorting run over the already-fetched list (the list endpoint
      takes no filter parameters), so redrawing never issues a request. */
   const visible = visibleKeys();
@@ -1572,31 +2251,40 @@ function drawPoolKeysTable() {
       poolKeys.records.length
         ? emptyState('No keys match the current filters.')
         : emptyState(
-          'No provider keys yet. Add one to start routing requests.',
-          '+ Add your first key',
+          poolKeys.loaded ? 'No provider keys yet. Add one to start routing requests.' : 'Not loaded.',
+          poolKeys.loaded ? '+ Add your first key' : null,
           openAddKey
         )
     );
     return;
   }
 
+  const columns = visibleKeyColumns();
   const head = el('thead');
   const headRow = el('tr');
-  for (const column of POOL_KEY_COLUMNS) {
-    const th = el('th', null);
+  for (const column of columns) {
+    const th = el('th', column.numeric ? 'num' : null);
     th.scope = 'col';
+    if (column.title) {
+      th.title = column.title;
+    }
+    if (column.unsortable) {
+      th.textContent = column.label;
+      headRow.append(th);
+      continue;
+    }
     const active = poolKeys.sort.column === column.key;
     if (active) {
       th.setAttribute('aria-sort', poolKeys.sort.ascending ? 'ascending' : 'descending');
     }
-    const button = el(
+    const sorter = el(
       'button',
       'sort-button',
       column.label + (active ? (poolKeys.sort.ascending ? ' ▲' : ' ▼') : '')
     );
-    button.type = 'button';
-    button.addEventListener('click', () => sortBy(column.key));
-    th.append(button);
+    sorter.type = 'button';
+    sorter.addEventListener('click', () => sortBy(column.key));
+    th.append(sorter);
     headRow.append(th);
   }
   const actionsHead = el('th', 'actions-col', 'Actions');
@@ -1604,54 +2292,17 @@ function drawPoolKeysTable() {
   headRow.append(actionsHead);
   head.append(headRow);
 
+  const selected = typeof drawerState === 'object' && drawerState.kind === 'key' ? drawerState.id : null;
   const rowFor = (record) => {
-    const tr = el('tr');
-    for (const column of POOL_KEY_COLUMNS) {
-      const cell = el('td');
-      if (column.key === 'state') {
-        cell.append(el('span', 'badge badge--' + record.state, STATE_LABELS[record.state] || record.state));
-      } else if (column.key === 'supermode') {
-        const on = record.supermode !== false;
-        cell.append(el('span', 'badge badge--' + (on ? 'active' : 'suspended'), on ? 'On' : 'Off'));
-        if (!on) {
-          cell.title = 'Direct requests still use this key; supermode skips its models';
-        }
-      } else {
-        const formatted = formatCell(column, record);
-        if (column.key === 'models') {
-          // One line: first model, "+N" for the rest, full list on hover.
-          const list = record.models || [];
-          cell.classList.add('models-column');
-          cell.append(el('span', 'models-text', list.length ? list[0] : formatted));
-          if (list.length > 1) {
-            cell.append(el('span', 'models-more', '+' + (list.length - 1)));
-          }
-          cell.title = list.join('\n');
-          if (list.length) {
-            const copy = el('button', 'models-copy', 'Copy');
-            copy.type = 'button';
-            copy.title = 'Copy all model names';
-            copy.addEventListener('click', (event) => {
-              event.stopPropagation();
-              navigator.clipboard.writeText(list.join(', ')).then(() => {
-                copy.textContent = 'Copied';
-                setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
-              });
-            });
-            cell.append(copy);
-          }
-        } else if (column.key === 'last_modified_by' && record.last_modified_by) {
-          // Operator ids are long UUIDs: show the short form, the full id on hover.
-          cell.textContent = shortId(record.last_modified_by);
-          cell.title = record.last_modified_by;
-        } else {
-          cell.textContent = formatted;
-          if (column.key === 'provider' && record.base_url) {
-            cell.title = record.base_url;
-          }
-        }
+    const util = keyUtil(record);
+    const tr = el('tr', 'is-clickable' + (record.id === selected ? ' is-selected' : ''));
+    tr.addEventListener('click', (event) => {
+      if (!event.target.closest('button, a, input, select, label')) {
+        openKeyDrawer(record.id);
       }
-      tr.append(cell);
+    });
+    for (const column of columns) {
+      tr.append(keyCell(record, column, util));
     }
     tr.append(rowActionCell(record));
     return tr;
@@ -1663,10 +2314,11 @@ function drawPoolKeysTable() {
     paginatedRecords,
     keyGrouping(poolKeys.group, (members) => {
       const available = members.filter((key) => key.state === 'active').length;
-      return plural(members.length, 'key') + ' · ' + available + ' available';
+      const used = members.reduce((sum, key) => sum + ((keyUtil(key) || {}).used || 0), 0);
+      return plural(members.length, 'key') + ' · ' + available + ' available · ' + plural(used, 'request') + ' this period';
     }),
     rowFor,
-    POOL_KEY_COLUMNS.length + 1
+    columns.length + 1
   );
 
   body.replaceChildren(
@@ -1792,6 +2444,13 @@ function addKeyPayload(fields) {
   }
   if (fields.supermode) {
     payload.supermode = fields.supermode.checked;
+  }
+  /* Sent only when filled in, so the gateway's defaults apply otherwise. */
+  for (const name of ['priority', 'weight']) {
+    const control = fields[name];
+    if (control && control.value.trim() !== '') {
+      payload[name] = Number(control.value);
+    }
   }
 
   return payload;
@@ -2081,6 +2740,15 @@ function buildAddForm(modal) {
   const supermode = control('input', 'supermode', 'checkbox');
   supermode.checked = true;
 
+  const priority = control('input', 'priority', 'number');
+  priority.min = '0';
+  priority.max = '1000';
+  priority.placeholder = '100';
+  const weight = control('input', 'weight', 'number');
+  weight.min = '1';
+  weight.max = '100';
+  weight.placeholder = '1';
+
   /* Before the key exists in the pool, the provider is asked with the key the
      operator just pasted; it is used for that one request and not kept. */
   const picker = buildModelPicker(models, async () => {
@@ -2127,8 +2795,20 @@ function buildAddForm(modal) {
     labelled('Use in Supermode', supermode),
     scheduleButtons(resetAt)
   );
+  const routingGrid = el('div', 'form-grid');
+  const priorityField = labelled('Priority (0–1000, lower first)', priority);
+  priorityField.append(el('span', 'field-hint', 'Empty = 100. Used by the priority strategy.'));
+  const weightField = labelled('Weight (1–100)', weight);
+  weightField.append(el('span', 'field-hint', 'Empty = 1. Share of traffic under the weighted strategy.'));
+  routingGrid.append(priorityField, weightField);
 
-  form.append(grid, el('h4', 'form-section', 'Limits (optional)'), limitsGrid);
+  form.append(
+    grid,
+    el('h4', 'form-section', 'Routing (optional)'),
+    routingGrid,
+    el('h4', 'form-section', 'Limits (optional)'),
+    limitsGrid
+  );
 
   form.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -2145,6 +2825,8 @@ function buildAddForm(modal) {
         resetAt,
         resetPeriodHours,
         supermode,
+        priority,
+        weight,
       });
     } catch (err) {
       modal.status.report(err.param ? err.param + ': ' + err.message : err.message, 'error');
@@ -2179,11 +2861,8 @@ function buildAddForm(modal) {
       form.reset();
       closeModal();
       replaceRecord(created);
-      poolKeys.panel.report(
-        keyName(created) + ' added. It is routable now. Use Test on its row to check it answers.',
-        'ok'
-      );
-    }, drawPoolKeysTable).finally(() => {
+      keyReport(keyName(created) + ' added. It is routable now. Use Test on its row to check it answers.', 'ok');
+    }, afterKeyChange).finally(() => {
       if (modal.primaryButton) {
         modal.primaryButton.disabled = false;
       }
@@ -2193,58 +2872,130 @@ function buildAddForm(modal) {
   return form;
 }
 
-async function loadKeys() {
-  poolKeys.panel.report('Loading keys…', 'pending');
-  // Reset pagination when loading new data
-  poolKeys.pager.page = 1;
-  try {
-    poolKeys.records = await apiFetch(POOL_KEYS_PATH);
-    poolKeys.panel.report(poolKeys.records.length + ' key(s) in the pool.', 'ok');
-  } catch (err) {
-    if (!(err instanceof SignedOut)) {
-      poolKeys.panel.report(err.message, 'error');
-    }
-  }
-  drawPoolKeysTable();
-}
-
-function renderPoolKeys(view) {
-  poolKeys.records = [];
-  poolKeys.filters = { state: '', provider: '', query: '' };
-  poolKeys.group = savedChoice('group.poolKeys', 'provider', KEY_GROUPS.map((entry) => entry[0]));
-  poolKeys.sort = { column: 'name', ascending: true };
-  poolKeys.panel = createStatus();
-  poolKeys.body = el('div', 'table-wrap');
-
-  mountPage(view, {
-    title: 'Pool Keys',
-    status: poolKeys.panel,
-    actions: [button('+ Add key', 'primary', openAddKey), refreshButton(() => loadKeys())],
-    tools: [buildFilters()],
-    content: [poolKeys.body],
-  });
-  loadKeys();
-}
-
-/* -- Utilization & Failover ------------------------------------------------------
+/* -- Keys: utilization, paused models, failover events, groups -------------------
  *
- * Read-only views of utilization and failover events. The seamless-failover rate
- * is computed from the events currently loaded, so paging in more events moves it.
+ * One page for everything about the pool. The key list and the utilization view
+ * load together and merge into one table; the seamless-failover rate is computed
+ * from the events currently loaded, so paging in more events moves it.
  */
 
 const health = {
   utilization: null,
+  utilByKey: new Map(),
   events: [],
   nextBefore: null,
+  eventsLoaded: false,
+  eventsCapped: false,
   panel: null,
   summary: null,
-  keyTable: null,
   eventTable: null,
   modelList: null,
   options: null,
   config: null,
   loadMore: null,
+  keyPager: newPager(),
+  eventPager: newPager(),
 };
+
+/* Countdowns need moments, not "seconds left as of the load": stamp them once. */
+function setUtilization(utilization, loadedAt) {
+  health.utilization = utilization;
+  health.utilByKey = new Map();
+  for (const key of utilization.keys || []) {
+    health.utilByKey.set(key.key_id, stampUtilKey(key, loadedAt));
+  }
+}
+
+/* A refresh adds what is newer than the newest event shown and keeps the older
+   pages the operator loaded. A gap wider than one page starts over. */
+function mergeNewestEvents(page, keepLoaded) {
+  const newest = health.events.length ? health.events[0].ts : null;
+  const fresh = newest ? page.events.filter((event) => event.ts > newest) : page.events;
+  if (keepLoaded && newest && fresh.length < page.events.length) {
+    const merged = fresh.concat(health.events);
+    health.events = merged.slice(0, EVENTS_MAX_LOADED);
+    health.eventsCapped = health.eventsCapped || merged.length > EVENTS_MAX_LOADED;
+  } else {
+    health.events = page.events;
+    health.eventsCapped = false;
+    health.nextBefore = page.next_before === undefined ? null : page.next_before;
+  }
+  health.eventsLoaded = true;
+}
+
+const keysLoad = latestOnly();
+
+/* Everything the Keys page shows, in parallel. `quiet` is a refresh: no
+   "Loading…", the paging and any message from an action stay; an error is
+   reported but the data already shown is kept. */
+async function loadKeysPage({ quiet = false } = {}) {
+  if (!quiet) {
+    poolKeys.panel.report('Loading keys…', 'pending');
+  }
+  let results;
+  try {
+    results = await keysLoad(() =>
+      Promise.allSettled([
+        apiFetch(POOL_KEYS_PATH),
+        apiFetch(UTILIZATION_PATH),
+        apiFetch(CONFIG_PATH),
+        apiFetch(eventsPath(null)),
+        loadGroups(),
+      ])
+    );
+  } catch (err) {
+    return; /* a newer load is on its way */
+  }
+  if (results.some((result) => result.status === 'rejected' && result.reason instanceof SignedOut)) {
+    return;
+  }
+  const loadedAt = Date.now();
+  const [records, utilization, config, events, groupList] = results;
+  const failures = [];
+  if (records.status === 'fulfilled') {
+    poolKeys.records = records.value;
+    poolKeys.loaded = true;
+  } else {
+    failures.push(records.reason.message);
+  }
+  if (utilization.status === 'fulfilled') {
+    setUtilization(utilization.value, loadedAt);
+  } else {
+    failures.push('Utilization: ' + utilization.reason.message);
+  }
+  /* The options strip is optional; the rest still loads. */
+  health.config = config.status === 'fulfilled' ? config.value : null;
+  if (events.status === 'fulfilled') {
+    mergeNewestEvents(events.value, quiet);
+  } else {
+    failures.push('Failover events: ' + events.reason.message);
+  }
+  if (groupList.status === 'rejected') {
+    failures.push('Groups: ' + groupList.reason.message);
+  }
+
+  if (failures.length) {
+    poolKeys.panel.report((quiet ? 'Refresh failed: ' : '') + failures.join(' · '), 'error');
+    poolKeys.refreshFailed = quiet;
+  } else if (!quiet) {
+    poolKeys.panel.report(
+      plural(poolKeys.records.length, 'key') + ' in the pool · ' + plural(health.events.length, 'failover event') + ' loaded.',
+      'ok'
+    );
+  } else if (poolKeys.refreshFailed) {
+    poolKeys.refreshFailed = false;
+    poolKeys.panel.report('', 'ok');
+  }
+  if (currentPage.id === 'keys') {
+    drawKeysPage();
+    markUpdated();
+  }
+}
+
+/* Quiet reload after an action, from anywhere. */
+function reloadKeys() {
+  return currentPage.id === 'keys' ? loadKeysPage({ quiet: true }) : Promise.resolve();
+}
 
 function humanizeSeconds(total) {
   if (total === null || total === undefined) {
@@ -2321,6 +3072,9 @@ function seamlessFailoverRate() {
 }
 
 function drawSummary() {
+  if (!health.summary) {
+    return;
+  }
   const aggregate = health.utilization ? health.utilization.aggregate : null;
   const rate = seamlessFailoverRate();
 
@@ -2393,6 +3147,8 @@ function saveChoice(name, value) {
 /* Grouping. Rows gather under a header line that says how many there are and whatever
    totals the page wants; a click on the header folds the group. `group` is
    { key(item), label(key), summary(items) }; pass null for a flat list. */
+const foldedGroups = new Set();
+
 function appendGrouped(tbody, items, group, rowFor, colspan) {
   if (!group) {
     for (const item of items) {
@@ -2414,16 +3170,26 @@ function appendGrouped(tbody, items, group, rowFor, colspan) {
   for (const [key, members] of ordered) {
     const rowEls = members.map(rowFor);
     const label = group.label(key);
-    const toggle = el('button', 'group-toggle', '\u25be ' + label);
-    toggle.type = 'button';
-    toggle.setAttribute('aria-expanded', 'true');
-    toggle.addEventListener('click', () => {
-      const open = toggle.getAttribute('aria-expanded') !== 'true';
+    /* A folded group stays folded when the page refreshes itself. */
+    const foldKey = window.location.hash.split('/')[1] + '\u0000' + label;
+    const paint = (open) => {
       toggle.setAttribute('aria-expanded', String(open));
       toggle.textContent = (open ? '\u25be ' : '\u25b8 ') + label;
       for (const row of rowEls) {
         row.hidden = !open;
       }
+    };
+    const toggle = el('button', 'group-toggle');
+    toggle.type = 'button';
+    paint(!foldedGroups.has(foldKey));
+    toggle.addEventListener('click', () => {
+      const open = toggle.getAttribute('aria-expanded') !== 'true';
+      if (open) {
+        foldedGroups.delete(foldKey);
+      } else {
+        foldedGroups.add(foldKey);
+      }
+      paint(open);
     });
     const cell = el('td');
     cell.colSpan = colspan;
@@ -2504,18 +3270,24 @@ const PAUSE_REASONS = {
   auth: 'key refused',
 };
 
-/* "daily limit reached, back in 7h 14m (at 01:00)": the cause, the wait and the clock time. */
-function backIn(seconds, reason) {
-  const wait = Math.max(0, Math.round(seconds || 0));
-  const text = 'back in ' + humanizeSeconds(wait) + ' (at ' + formatDate(new Date(Date.now() + wait * 1000).toISOString()) + ')';
-  return reason ? reason + ', ' + text : text;
+/* "daily limit reached, back in 7m 14s (at 01:00)": the cause, the wait (ticking)
+   and the clock time. */
+function backInNode(deadlineMs, reason) {
+  const at = formatDate(new Date(deadlineMs).toISOString());
+  return countdownNode('span', 'note', deadlineMs, (seconds) =>
+    (reason ? reason + ', ' : '') + (seconds > 0 ? 'back in ' + countdownText(seconds) + ' (at ' + at + ')' : 'due back now')
+  );
 }
 
 /* When the key's counters start again: the countdown, and the moment it points at. */
 function renewCell(key) {
   const cell = el('td');
   const line = el('div', 'cell-line');
-  line.append(el('span', null, humanizeSeconds(key.seconds_to_reset)));
+  if (key._resetAt) {
+    line.append(countdownNode('span', null, key._resetAt, (seconds) => (seconds > 0 ? countdownText(seconds) : 'renewing now')));
+  } else {
+    line.append(el('span', null, humanizeSeconds(key.seconds_to_reset)));
+  }
   if (key.next_reset_at) {
     line.append(el('span', 'note', 'at ' + formatDate(key.next_reset_at)));
   }
@@ -2684,118 +3456,39 @@ function providerLimitCell(key) {
   return cell;
 }
 
-function drawUtilizationKeys() {
-  const keys = health.utilization ? health.utilization.keys : [];
-  if (!keys.length) {
-    health.keyTable.replaceChildren(
-      el('p', 'note', health.utilization ? 'No provider keys in the pool.' : 'Not loaded.')
-    );
-    return;
-  }
-
-  const head = el('thead');
-  const headRow = el('tr');
-  for (const label of ['Key', 'Status', 'Provider limits', 'Requests this period', 'Tokens this period', 'Renews in']) {
-    const th = el('th', null, label);
-    th.scope = 'col';
-    if (label === 'Renews in') {
-      th.title =
-        'When this key\u2019s own request and token budgets start again (default: midnight UTC). ' +
-        'It does not predict the provider\u2019s quota; change it in Pool Keys, Edit.';
-    }
-    if (label === 'Provider limits') {
-      th.title =
-        'Rate-limit headroom the provider reported on this key\u2019s last request. ' +
-        'It is captured from response headers; no provider call is made for it.';
-    }
-    headRow.append(th);
-  }
-  head.append(headRow);
-
-  const rowFor = (key) => {
-    const name = el('td');
-    name.textContent = keyName(key);
-    name.title = 'Key ' + key.key_id;
-
-    /* Everything about a key stays on its one row, notes included. */
-    const status = el('td');
-    const statusLine = el('div', 'cell-line');
-    status.append(statusLine);
-    statusLine.append(el('span', 'badge badge--' + key.state, STATE_LABELS[key.state] || key.state));
-    /* Say why a key is held back and when it returns: "back in 7h 14m (at 01:00)". */
-    const reason = PAUSE_REASONS[key.pause_reason];
-    if (key.state === 'cooldown' && key.cooldown_remaining_s) {
-      statusLine.append(el('span', 'note', backIn(key.cooldown_remaining_s, reason)));
-    } else if (key.state === 'exhausted' && key.exhausted_reset_at) {
-      const wait = (Date.parse(key.exhausted_reset_at) - Date.now()) / 1000;
-      statusLine.append(el('span', 'note', backIn(wait, reason)));
-    }
-    /* Per-model pauses can be long lists; they live in "Unavailable models", not in this row. */
-    const paused = (key.cooling_models || []).length;
-    if (paused) {
-      statusLine.append(el('span', 'note', plural(paused, 'model') + ' paused'));
-    }
-
-    const tr = el('tr');
-    tr.append(
-      name,
-      status,
-      providerLimitCell(key),
-      budgetCell(key.used, key.daily_cap, 'requests'),
-      budgetCell(key.tokens_used, key.token_cap, 'tokens'),
-      renewCell(key)
-    );
-    return tr;
-  };
-
-  const summarize = (members) =>
-    plural(members.length, 'key') +
-    ' \u00b7 ' +
-    plural(members.reduce((sum, key) => sum + (key.used || 0), 0), 'request') +
-    ' \u00b7 ' +
-    plural(members.reduce((sum, key) => sum + (key.tokens_used || 0), 0), 'token');
-
-  const tbody = el('tbody');
-  appendGrouped(
-    tbody,
-    pageOf(health.keyPager, keys),
-    keyGrouping(health.group, summarize),
-    rowFor,
-    6
-  );
-
-  health.keyTable.replaceChildren(
-    el(
-      'p',
-      'note',
-      'A period is each key\u2019s own reset window; both counters restart when it renews. Tokens ' +
-        'count only replies where the provider reported them. Change limits in Pool Keys \u2192 Edit. ' +
-        'Provider limits are what the provider\u2019s rate-limit headers said on the key\u2019s last request; click one for details.'
-    ),
-    ...withPager(tableOf(head, tbody), pagerBar(health.keyPager, keys.length, 'key', drawUtilizationKeys))
-  );
-}
-
 /* Models a key cannot serve right now, merged across keys: one card per model, not a table
    row, so long model ids wrap instead of forcing a sideways scroll. */
 const UNAVAILABLE_CLEAR_PATH = '/v1/operator/pool/unavailable-models/clear';
 
-function clearModelPause(model) {
+/* `provider` narrows the clear to that provider's keys; `keyId` to one key. */
+function clearModelPause(model, provider, keyId) {
+  const body = { model };
+  if (provider) {
+    body.provider = provider;
+  }
+  if (keyId) {
+    body.key_id = keyId;
+  }
   return apiFetch(UNAVAILABLE_CLEAR_PATH, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model }),
+    body: JSON.stringify(body),
   });
 }
 
 function drawUnavailableModels() {
+  if (!health.modelList) {
+    return;
+  }
   const keys = health.utilization ? health.utilization.keys : [];
   const byModel = new Map();
   for (const key of keys) {
     for (const cooling of key.cooling_models || []) {
-      const entry = byModel.get(cooling.model) || { model: cooling.model, keys: 0, seconds: 0, reason: null, providers: new Set() };
+      const entry = byModel.get(cooling.model) || { model: cooling.model, keys: 0, seconds: 0, until: 0, reason: null, providers: new Set(), keyIds: [] };
       entry.keys += 1;
+      entry.keyIds.push(key.key_id);
       entry.seconds = Math.max(entry.seconds, cooling.seconds_remaining || 0);
+      entry.until = Math.max(entry.until, cooling._until || Date.now() + (cooling.seconds_remaining || 0) * 1000);
       entry.reason = entry.reason || cooling.reason;
       if (key.provider) entry.providers.add(key.provider);
       byModel.set(cooling.model, entry);
@@ -2814,9 +3507,12 @@ function drawUnavailableModels() {
     const reason = PAUSE_REASONS[entry.reason] || 'paused';
     meta.append(
       el('span', 'badge badge--' + (entry.reason === 'model_unavailable' ? 'suspended' : 'cooldown'), reason),
-      el('span', 'note', backIn(entry.seconds, null)),
+      backInNode(entry.until, null),
       el('span', 'note', [...entry.providers].map(providerName).join(', ') + ' · ' + plural(entry.keys, 'key'))
     );
+    for (const keyId of entry.keyIds.slice(0, 6)) {
+      meta.append(keyLink(keyId, failoverKeyName(keyId)));
+    }
     const clear = button('Clear pause', 'ghost btn-sm', () => {
       health.panel.run(
         () => clearModelPause(entry.model),
@@ -2825,7 +3521,7 @@ function drawUnavailableModels() {
             entry.model + ': cleared on ' + plural(result.cleared, 'key') + '. The next request decides again.',
             'ok'
           );
-          await loadHealth();
+          await reloadKeys();
         }
       );
     });
@@ -2854,7 +3550,7 @@ function drawUnavailableModels() {
           },
           async (count) => {
             health.panel.report('Cleared ' + plural(count, 'paused model') + '.', 'ok');
-            await loadHealth();
+            await reloadKeys();
           }
         );
       })
@@ -2891,6 +3587,9 @@ function failoverKeyName(id, names) {
 }
 
 function drawEvents() {
+  if (!health.eventTable) {
+    return;
+  }
   if (!health.events.length) {
     health.eventTable.replaceChildren(
       el(
@@ -2899,7 +3598,6 @@ function drawEvents() {
         health.eventsLoaded ? 'No failover events recorded.' : 'No failover events loaded.'
       )
     );
-    // Hide load more button when no events
     if (health.loadMore) {
       health.loadMore.hidden = true;
     }
@@ -2907,7 +3605,7 @@ function drawEvents() {
   }
 
   const names = failoverKeyNames();
-  const nameOf = (id) => failoverKeyName(id, names);
+  const link = (id) => (id ? keyLink(id, failoverKeyName(id, names)) : el('span', null, '—'));
 
   const head = el('thead');
   const headRow = el('tr');
@@ -2926,8 +3624,12 @@ function drawEvents() {
     );
 
     const keys = el('td');
-    keys.textContent = nameOf(event.source_key_id) + ' → ' + nameOf(event.target_key_id);
-    keys.title = [event.source_key_id, event.target_key_id].filter(Boolean).join(' → ');
+    const line = el('div', 'cell-line');
+    line.append(link(event.source_key_id));
+    if (event.target_key_id && event.target_key_id !== event.source_key_id) {
+      line.append(el('span', 'note', '→'), link(event.target_key_id));
+    }
+    keys.append(line);
 
     const request = el('td');
     request.textContent = shortId(event.request_id);
@@ -2965,18 +3667,17 @@ function drawEvents() {
     )
   );
   health.eventTable.replaceChildren(...parts);
+  paintLoadMore();
+}
 
-  // Update load more button state
-  if (health.loadMore) {
-    const hasMore = health.nextBefore !== null && !health.eventsCapped;
-    health.loadMore.hidden = !hasMore;
-    health.loadMore.disabled = false;
-    
-    // Update button text to show how many events loaded
-    health.loadMore.textContent = hasMore 
-      ? `Load older events (${health.events.length} loaded so far)`
-      : `All available events loaded (${health.events.length} shown)`;
+function paintLoadMore() {
+  if (!health.loadMore) {
+    return;
   }
+  const hasMore = health.nextBefore !== null && !health.eventsCapped;
+  health.loadMore.hidden = !hasMore;
+  health.loadMore.disabled = false;
+  health.loadMore.textContent = 'Load older events (' + health.events.length + ' loaded so far)';
 }
 
 /* Which routing options are on right now, so an operator sees at a glance why a
@@ -3004,31 +3705,46 @@ function drawActiveOptions() {
           + (config.master_model ? ' (overridden by the master model)' : '')
         : 'Not set'),
     card('Share models by provider', config.share_models_by_provider === true,
-      config.share_models_by_provider ? 'Each key serves its provider’s combined model list' : 'Each key serves its own list')
+      config.share_models_by_provider ? 'Each key serves its provider’s combined model list' : 'Each key serves its own list'),
+    ...(config.routing_strategy
+      ? [card(
+          'Routing: ' + (STRATEGY_LABELS[config.routing_strategy] || config.routing_strategy),
+          true,
+          (STRATEGY_HINTS[config.routing_strategy] || '') +
+            (Object.keys(config.model_routing_strategies || {}).length
+              ? ' ' + plural(Object.keys(config.model_routing_strategies).length, 'model') + ' use their own strategy.'
+              : '')
+        )]
+      : [])
   );
 }
 
-function drawHealth() {
+function drawKeysPage() {
   drawActiveOptions();
   drawSummary();
-  drawUtilizationKeys();
+  drawPoolKeysTable();
   drawUnavailableModels();
   drawEvents();
-  health.loadMore.hidden = health.nextBefore === null || health.eventsCapped;
+  drawGroups();
+  paintKeyTabs();
 }
 
 /* The cursor is an ISO timestamp ending in "+00:00"; interpolated raw, the "+"
    is read as a space and the next page comes back rejected. */
-function eventsPath(before) {
-  const query = 'limit=' + EVENTS_PAGE_SIZE;
-  return before
-    ? EVENTS_PATH + '?' + query + '&before=' + encodeURIComponent(before)
-    : EVENTS_PATH + '?' + query;
+function eventsPath(before, keyId) {
+  let query = 'limit=' + EVENTS_PAGE_SIZE;
+  if (before) {
+    query += '&before=' + encodeURIComponent(before);
+  }
+  if (keyId) {
+    query += '&key_id=' + encodeURIComponent(keyId);
+  }
+  return EVENTS_PATH + '?' + query;
 }
 
 async function loadEventsPage(before) {
   const page = await apiFetch(eventsPath(before));
-  const merged = before ? health.events.concat(page.events) : page.events;
+  const merged = health.events.concat(page.events);
   health.events = merged.slice(0, EVENTS_MAX_LOADED);
   health.eventsCapped = merged.length > EVENTS_MAX_LOADED;
   health.nextBefore = health.eventsCapped
@@ -3037,73 +3753,80 @@ async function loadEventsPage(before) {
       ? null
       : page.next_before;
   health.eventsLoaded = true;
-  
-  // Update button state after loading
-  if (health.loadMore) {
-    const hasMore = health.nextBefore !== null && !health.eventsCapped;
-    health.loadMore.hidden = !hasMore;
-    health.loadMore.disabled = false;
-    
-    // Update button text to show how many events loaded
-    health.loadMore.textContent = hasMore 
-      ? `Load older events (${health.events.length} loaded so far)`
-      : `All available events loaded (${health.events.length} shown)`;
+}
+
+/* -- the tabs of the Keys page ---------------------------------------------------- */
+
+const KEY_PAGE_TABS = [
+  ['keys', 'Keys'],
+  ['paused', 'Paused models'],
+  ['events', 'Failover events'],
+  ['groups', 'Groups'],
+];
+
+const keysPage = { tab: 'keys', tabButtons: {}, panels: {} };
+
+function selectKeyTab(id) {
+  keysPage.tab = id;
+  saveChoice('keys.tab', id);
+  for (const [tabId, tab] of Object.entries(keysPage.tabButtons)) {
+    tab.classList.toggle('is-active', tabId === id);
+    tab.setAttribute('aria-selected', String(tabId === id));
+    keysPage.panels[tabId].hidden = tabId !== id;
   }
 }
 
-async function loadHealth() {
-  health.panel.report('Loading…', 'pending');
-  health.eventsLoaded = false;
-
-  /* The two reads are independent: a failed utilization read must not leave the
-     events list stale on Refresh (and vice versa). */
-  const failures = [];
-  try {
-    health.utilization = await apiFetch(UTILIZATION_PATH);
-  } catch (err) {
-    if (err instanceof SignedOut) {
-      return;
+function paintKeyTabs() {
+  const paused = new Set();
+  for (const key of health.utilization ? health.utilization.keys : []) {
+    for (const cooling of key.cooling_models || []) {
+      paused.add(cooling.model);
     }
-    failures.push(err.message);
   }
-  try {
-    health.config = await apiFetch(CONFIG_PATH);
-  } catch (err) {
-    if (err instanceof SignedOut) {
-      return;
+  const counts = {
+    keys: poolKeys.records.length,
+    paused: paused.size,
+    events: health.events.length,
+    groups: groups.supported ? groups.list.length : null,
+  };
+  for (const [id, label] of KEY_PAGE_TABS) {
+    const tab = keysPage.tabButtons[id];
+    if (!tab) {
+      continue;
     }
-    health.config = null; /* the options strip is optional; the rest still loads */
+    tab.textContent = label + (counts[id] === null || counts[id] === undefined ? '' : ' (' + NUMBER_FORMAT.format(counts[id]) + ')');
+    tab.classList.toggle('has-alert', id === 'paused' && counts.paused > 0);
   }
-  try {
-    await loadEventsPage(null);
-  } catch (err) {
-    if (err instanceof SignedOut) {
-      return;
+  /* An older gateway has no groups: the tab goes away rather than erroring. */
+  const groupsTab = keysPage.tabButtons.groups;
+  if (groupsTab) {
+    groupsTab.hidden = !groups.supported;
+    if (!groups.supported && keysPage.tab === 'groups') {
+      selectKeyTab('keys');
     }
-    failures.push(err.message);
   }
-
-  if (failures.length) {
-    health.panel.report(failures.join(' · '), 'error');
-  } else {
-    health.panel.report(
-      health.utilization.keys.length + ' key(s) · ' + health.events.length + ' failover event(s).',
-      'ok'
-    );
-  }
-  drawHealth();
 }
 
-function renderHealth(view) {
+function renderKeys(view) {
+  poolKeys.records = [];
+  poolKeys.loaded = false;
+  poolKeys.refreshFailed = false;
+  poolKeys.group = savedChoice('group.poolKeys', 'provider', KEY_GROUPS.map((entry) => entry[0]));
+  poolKeys.panel = createStatus();
+  poolKeys.body = el('div', 'table-wrap');
+
+  health.panel = poolKeys.panel;
   health.utilization = null;
+  health.utilByKey = new Map();
   health.events = [];
   health.nextBefore = null;
   health.eventsLoaded = false;
   health.eventsCapped = false;
-  health.keyPager = newPager();
   health.eventPager = newPager();
-  health.panel = createStatus();
-
+  health.summary = el('div', 'summary');
+  health.eventTable = el('div', 'table-wrap');
+  health.modelList = el('div', 'model-list');
+  health.options = el('div', 'option-strip');
   health.loadMore = el('button', 'ghost load-more', 'Load older events');
   health.loadMore.type = 'button';
   health.loadMore.hidden = true;
@@ -3116,7 +3839,9 @@ function renderHealth(view) {
         () => loadEventsPage(health.nextBefore),
         () => {
           health.panel.report(health.events.length + ' failover event(s) loaded.', 'ok');
-          drawHealth();
+          drawEvents();
+          drawSummary();
+          paintKeyTabs();
         }
       )
       .finally(() => {
@@ -3124,41 +3849,404 @@ function renderHealth(view) {
       });
   });
 
-  health.summary = el('div', 'summary');
-  health.keyTable = el('div', 'table-wrap');
-  health.group = savedChoice('group.keys', 'provider', KEY_GROUPS.map((entry) => entry[0]));
-  health.eventTable = el('div', 'table-wrap');
-  health.modelList = el('div', 'model-list');
-  health.options = el('div', 'option-strip');
+  groups.box = el('div', 'stack');
 
-  const groupBy = pairSelect(KEY_GROUPS, health.group);
-  groupBy.addEventListener('change', () => {
-    health.group = groupBy.value;
-    health.keyPager.page = 1;
-    saveChoice('group.keys', health.group);
-    drawUtilizationKeys();
-  });
-  const filters = el('div', 'filters');
-  filters.append(labelled('Group keys', groupBy));
+  keysPage.tab = savedChoice('keys.tab', 'keys', KEY_PAGE_TABS.map((entry) => entry[0]));
+  keysPage.tabButtons = {};
+  keysPage.panels = {
+    keys: el('div', 'stack key-tab-panel'),
+    paused: el('div', 'stack key-tab-panel'),
+    events: el('div', 'stack key-tab-panel'),
+    groups: el('div', 'stack key-tab-panel'),
+  };
+  keysPage.panels.keys.append(buildFilters(), poolKeys.body);
+  keysPage.panels.paused.append(health.modelList);
+  keysPage.panels.events.append(health.eventTable, health.loadMore);
+  keysPage.panels.groups.append(groups.box);
+
+  const bar = el('div', 'lf-tabs');
+  bar.setAttribute('role', 'tablist');
+  for (const [id, label] of KEY_PAGE_TABS) {
+    const tab = el('button', 'lf-tab', label);
+    tab.type = 'button';
+    tab.setAttribute('role', 'tab');
+    tab.addEventListener('click', () => selectKeyTab(id));
+    keysPage.tabButtons[id] = tab;
+    keysPage.panels[id].setAttribute('role', 'tabpanel');
+    bar.append(tab);
+  }
 
   mountPage(view, {
-    title: 'Utilization & Failover',
-    status: health.panel,
-    actions: [refreshButton(() => loadHealth())],
-    tools: [filters],
+    title: 'Keys',
+    description: 'Every provider key with its settings, live state and usage. Click a key for everything about it: status, settings, errors and performance.',
+    status: poolKeys.panel,
+    actions: [
+      button('+ Add key', 'primary', openAddKey),
+      exportKeysButton(),
+      refreshButton(() => loadKeysPage()),
+    ],
     content: [
       health.options,
       health.summary,
-      el('h3', null, 'Utilization by key'),
-      health.keyTable,
-      el('h3', null, 'Unavailable models'),
-      health.modelList,
-      el('h3', null, 'Failover events'),
-      health.eventTable,
-      health.loadMore,
+      bar,
+      keysPage.panels.keys,
+      keysPage.panels.paused,
+      keysPage.panels.events,
+      keysPage.panels.groups,
     ],
   });
-  loadHealth();
+  selectKeyTab(keysPage.tab);
+  registerPage({
+    refresh: () => loadKeysPage({ quiet: true }),
+    intervalMs: AUTO_REFRESH_MS,
+    changes: ['pool_key', 'pool_model', 'pool_group', 'pool.', 'config'],
+  });
+  drawKeysPage();
+  loadKeysPage();
+}
+
+/* -- Groups -------------------------------------------------------------------------
+ *
+ * A group is an ordered list of (key, model) members with its own strategy. A client
+ * asks for it with the model "group:<name>"; one key is "key:<id>/<model>".
+ */
+
+const GROUP_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const groups = { list: [], supported: true, box: null };
+
+/* Resolves to the list; a gateway without groups (404) is "not supported", not an error. */
+async function loadGroups() {
+  try {
+    const body = await apiFetch(GROUPS_PATH);
+    groups.list = (body && body.groups) || [];
+    groups.supported = true;
+  } catch (err) {
+    if (err instanceof RequestFailed && (err.status === 404 || err.status === 405)) {
+      groups.supported = false;
+      groups.list = [];
+    } else {
+      throw err;
+    }
+  }
+  return groups.list;
+}
+
+function groupsOfKey(keyId) {
+  return groups.list
+    .map((group) => ({ group, members: (group.members || []).filter((member) => member.key_id === keyId) }))
+    .filter((entry) => entry.members.length);
+}
+
+/* "group:coding" with a copy button: what a client puts in "model". */
+function clientModelString(text, title) {
+  const box = el('span', 'model-string');
+  box.append(el('code', null, text), copyButton(() => text, title || 'Copy ' + text));
+  return box;
+}
+
+/* Key names for pages that link keys without showing the Keys page; a failure
+   only means ids are shown instead of names. */
+async function ensureKeyNames() {
+  if (poolKeys.records.length) {
+    return;
+  }
+  try {
+    const list = await apiFetch(POOL_KEYS_PATH);
+    if (Array.isArray(list) && !poolKeys.records.length) {
+      poolKeys.records = list;
+    }
+  } catch (err) {
+    if (err instanceof SignedOut) {
+      throw err;
+    }
+  }
+}
+
+function keyLabelById(id) {
+  const record = poolKeys.records.find((entry) => entry.id === id);
+  if (record) {
+    return keyName(record);
+  }
+  /* The key list may not be loaded on this page: only call a key removed when it is. */
+  return poolKeys.records.length ? shortId(id) + ' (removed)' : shortId(id);
+}
+
+function drawGroups() {
+  if (!groups.box) {
+    return;
+  }
+  if (!groups.supported) {
+    groups.box.replaceChildren(el('p', 'note', 'This gateway does not support key groups.'));
+    return;
+  }
+  const intro = el(
+    'p',
+    'note',
+    'A group is an ordered list of keys and models with its own routing strategy, and may mix providers. ' +
+      'A client uses it by asking for the model shown here; failover stays inside the group.'
+  );
+  const add = button('+ New group', 'primary', () => openGroupEditor(null));
+  const head = el('div', 'section-head');
+  head.append(intro, add);
+  if (!groups.list.length) {
+    groups.box.replaceChildren(head, emptyState('No groups yet.'));
+    return;
+  }
+  const table = dataTable(
+    [
+      { label: 'Group', cell: (group) => {
+        const box = el('div', 'stack-tight');
+        box.append(el('strong', null, group.name));
+        if (group.description) {
+          box.append(el('span', 'note', group.description));
+        }
+        return box;
+      } },
+      { label: 'Client model', cell: (group) => clientModelString('group:' + group.name) },
+      { label: 'Strategy', cell: (group) => {
+        const badge = el('span', 'badge badge--suspended', STRATEGY_LABELS[group.strategy] || group.strategy);
+        badge.title = STRATEGY_HINTS[group.strategy] || '';
+        return badge;
+      } },
+      { label: 'Members, in order', cell: (group) => {
+        const list = el('ol', 'member-list');
+        for (const member of group.members || []) {
+          const item = el('li');
+          item.append(keyLink(member.key_id, keyLabelById(member.key_id)), el('span', 'note', ' · ' + member.model));
+          list.append(item);
+        }
+        return list;
+      } },
+      { label: '', cell: (group) => {
+        const cell = el('div', 'row-actions');
+        cell.append(
+          button('Edit', 'ghost btn-sm', () => openGroupEditor(group)),
+          button('Delete', 'ghost btn-sm danger', () => deleteGroup(group))
+        );
+        return cell;
+      } },
+    ],
+    groups.list,
+    ''
+  );
+  groups.box.replaceChildren(head, table);
+}
+
+async function deleteGroup(group) {
+  const confirmed = await confirmAction({
+    title: 'Delete group ' + group.name + '?',
+    message: 'Clients asking for group:' + group.name + ' get an unknown-model error from now on. The keys are not touched.',
+    confirmLabel: 'Delete group',
+  });
+  if (!confirmed) {
+    return;
+  }
+  poolKeys.panel.run(
+    async () => {
+      await apiFetch(GROUPS_PATH + '/' + encodeURIComponent(group.name), { method: 'DELETE' });
+      groups.list = groups.list.filter((entry) => entry.name !== group.name);
+      poolKeys.panel.report('Group ' + group.name + ' deleted.', 'ok');
+    },
+    async () => {
+      drawGroups();
+      paintKeyTabs();
+      await reloadKeys();
+    }
+  );
+}
+
+/* Create or edit a group: name (fixed once created), description, strategy, and the
+   members in order, each a key and one of that key's models. */
+function openGroupEditor(group) {
+  const editing = Boolean(group);
+  openModal({
+    title: editing ? 'Edit group ' + group.name : 'New key group',
+    content: (modal) => buildGroupForm(group, modal),
+    primary: { label: editing ? 'Save group' : 'Create group', formId: 'group-form' },
+    wide: true,
+  });
+}
+
+function buildGroupForm(group, modal) {
+  const form = el('form', 'stack');
+  form.id = 'group-form';
+  form.noValidate = true;
+
+  const name = el('input');
+  name.type = 'text';
+  name.id = 'group-name';
+  name.maxLength = 64;
+  name.placeholder = 'e.g. coding';
+  name.spellcheck = false;
+  name.autocomplete = 'off';
+  name.value = group ? group.name : '';
+  name.disabled = Boolean(group);
+
+  const description = el('input');
+  description.type = 'text';
+  description.maxLength = 200;
+  description.placeholder = 'optional';
+  description.value = group && group.description ? group.description : '';
+
+  const strategy = pairSelect(ROUTING_STRATEGIES.map((id) => [id, STRATEGY_LABELS[id]]), group ? group.strategy : 'priority');
+  const strategyHint = el('span', 'field-hint');
+  const paintHint = () => {
+    strategyHint.textContent = STRATEGY_HINTS[strategy.value] + (strategy.value === 'priority' ? ' In a group, member order comes first.' : '');
+  };
+  strategy.addEventListener('change', paintHint);
+  paintHint();
+  const strategyField = labelled('Strategy', strategy);
+  strategyField.append(strategyHint);
+
+  const preview = el('span', 'model-string');
+  const paintPreview = () => {
+    const value = name.value.trim();
+    preview.replaceChildren(
+      el('span', 'note', 'Clients ask for '),
+      el('code', null, 'group:' + (value || '<name>'))
+    );
+  };
+  name.addEventListener('input', paintPreview);
+  paintPreview();
+
+  const keys = [...poolKeys.records].sort((a, b) => keyName(a).localeCompare(keyName(b)));
+  const members = (group ? group.members || [] : []).map((member) => ({ ...member }));
+  const list = el('div', 'member-editor');
+
+  const drawMembers = () => {
+    if (!members.length) {
+      list.replaceChildren(el('p', 'note', 'No members yet. Add at least one key and model.'));
+      return;
+    }
+    list.replaceChildren(
+      ...members.map((member, index) => {
+        const row = el('div', 'member-row');
+        const rank = el('span', 'member-rank', String(index + 1));
+        const keyPairs = keys.map((key) => [key.id, keyName(key) + ' · ' + providerName(key.provider)]);
+        if (member.key_id && !keys.some((key) => key.id === member.key_id)) {
+          keyPairs.unshift([member.key_id, shortId(member.key_id) + ' (removed)']);
+        }
+        const keySelect = pairSelect([['', 'Choose a key…'], ...keyPairs], member.key_id || '');
+        keySelect.setAttribute('aria-label', 'Key of member ' + (index + 1));
+        const record = keys.find((key) => key.id === member.key_id);
+        const models = record ? [...(record.models || [])] : [];
+        if (member.model && !models.includes(member.model)) {
+          models.unshift(member.model);
+        }
+        const modelSelect = pairSelect([['', 'Choose a model…'], ...models.map((model) => [model, model])], member.model || '');
+        modelSelect.setAttribute('aria-label', 'Model of member ' + (index + 1));
+        modelSelect.disabled = !member.key_id;
+        keySelect.addEventListener('change', () => {
+          member.key_id = keySelect.value;
+          const chosen = keys.find((key) => key.id === member.key_id);
+          member.model = chosen && chosen.models && chosen.models.length ? chosen.models[0] : '';
+          drawMembers();
+        });
+        modelSelect.addEventListener('change', () => {
+          member.model = modelSelect.value;
+        });
+        const move = (delta) => {
+          const target = index + delta;
+          if (target < 0 || target >= members.length) {
+            return;
+          }
+          [members[index], members[target]] = [members[target], members[index]];
+          drawMembers();
+        };
+        const up = button('↑', 'ghost btn-sm', () => move(-1));
+        up.disabled = index === 0;
+        up.setAttribute('aria-label', 'Move up');
+        const down = button('↓', 'ghost btn-sm', () => move(1));
+        down.disabled = index === members.length - 1;
+        down.setAttribute('aria-label', 'Move down');
+        const remove = button('', 'icon-button', () => {
+          members.splice(index, 1);
+          drawMembers();
+        });
+        remove.append(uiIcon('close', 14));
+        remove.setAttribute('aria-label', 'Remove member ' + (index + 1));
+        row.append(rank, keySelect, modelSelect, up, down, remove);
+        return row;
+      })
+    );
+  };
+  drawMembers();
+  const addMember = button('+ Add member', 'ghost', () => {
+    members.push({ key_id: '', model: '' });
+    drawMembers();
+  });
+
+  const grid = el('div', 'form-grid');
+  grid.append(labelled('Name', name), labelled('Description', description), strategyField);
+  form.append(
+    grid,
+    preview,
+    el('h4', 'form-section', 'Members'),
+    el('p', 'note', 'Tried in this order under the priority strategy. A key can appear once per model.'),
+    list,
+    addMember
+  );
+
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const groupName = name.value.trim();
+    if (!GROUP_NAME_PATTERN.test(groupName)) {
+      modal.status.report('Name: lowercase letters, digits, "-" and "_", starting with a letter or digit (up to 64).', 'error');
+      name.focus();
+      return;
+    }
+    if (!group && groups.list.some((entry) => entry.name === groupName)) {
+      modal.status.report('A group named ' + groupName + ' already exists. Edit it instead.', 'error');
+      return;
+    }
+    const chosen = members.filter((member) => member.key_id || member.model);
+    if (!chosen.length || chosen.some((member) => !member.key_id || !member.model)) {
+      modal.status.report('Every member needs a key and a model; add at least one.', 'error');
+      return;
+    }
+    const seen = new Set();
+    for (const member of chosen) {
+      const pair = member.key_id + '\n' + member.model;
+      if (seen.has(pair)) {
+        modal.status.report('The same key and model is listed twice.', 'error');
+        return;
+      }
+      seen.add(pair);
+    }
+    const body = {
+      strategy: strategy.value,
+      members: chosen.map((member) => ({ key_id: member.key_id, model: member.model })),
+    };
+    if (description.value.trim() || (group && group.description)) {
+      body.description = description.value.trim() || null;
+    }
+    modal.primaryButton.disabled = true;
+    modal.status
+      .run(
+        () =>
+          apiFetch(GROUPS_PATH + '/' + encodeURIComponent(groupName), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+        async () => {
+          closeModal();
+          poolKeys.panel.report('Group ' + groupName + (group ? ' saved.' : ' created. Clients can ask for group:' + groupName + ' now.'), 'ok');
+          await loadGroups().catch(() => null);
+          drawGroups();
+          paintKeyTabs();
+          if (typeof refreshDrawer === 'function') {
+            refreshDrawer();
+          }
+        }
+      )
+      .finally(() => {
+        if (modal.primaryButton) {
+          modal.primaryButton.disabled = false;
+        }
+      });
+  });
+  return form;
 }
 
 /* -- Users ----------------------------------------------------------------------
@@ -3170,6 +4258,7 @@ function renderHealth(view) {
 
 const users = {
   accounts: [],
+  loaded: false,
   panel: null,
   table: null,
 };
@@ -3270,60 +4359,86 @@ function showIssuedKey(created) {
   }
 }
 
+function setAccountEnabled(account, enable, status) {
+  return status.run(
+    async () => {
+      const result = await apiFetch(accountStatusPath(account.id, enable ? 'enable' : 'disable'), { method: 'POST' });
+      account.status = result.status;
+      status.report('Account ' + (account.display_name || shortId(account.id)) + (enable ? ' enabled.' : ' disabled.'), 'ok');
+      return result;
+    },
+    afterAccountChange
+  );
+}
+
+async function deleteAccount(account, status) {
+  const name = account.display_name || shortId(account.id);
+  const confirmed = await confirmAction({
+    title: 'Delete ' + name + '?',
+    message:
+      'Its API keys stop working and its sessions are removed. This cannot be undone. ' +
+      'To block it without losing anything, use Disable instead.',
+    confirmLabel: 'Delete user',
+  });
+  if (!confirmed) {
+    return;
+  }
+  await status.run(
+    async () => {
+      await apiFetch(ACCOUNTS_PATH + '/' + encodeURIComponent(account.id), { method: 'DELETE' });
+      users.accounts = users.accounts.filter((candidate) => candidate.id !== account.id);
+      /* The shared name cache would keep offering the deleted user in pickers. */
+      delete accountNames[account.id];
+      forgetAccountNames();
+      if (typeof closeDrawerFor === 'function') {
+        closeDrawerFor('user', account.id);
+      }
+      if (users.panel && currentPage.id === 'users') {
+        users.panel.report('Account ' + name + ' deleted.', 'ok');
+      }
+    },
+    afterAccountChange
+  );
+}
+
+/* After a change to an account: redraw what is cached, reload quietly. */
+async function afterAccountChange() {
+  forgetAccountNames();
+  if (currentPage.id === 'users') {
+    drawUsers();
+    await loadUsers({ quiet: true });
+  }
+  if (typeof refreshDrawer === 'function') {
+    refreshDrawer();
+  }
+}
+
 function accountRowActions(account) {
   const cell = el('td', 'row-actions');
+  cell.addEventListener('click', (event) => event.stopPropagation());
   const disabled = account.status === 'disabled';
 
-  const toggle = button(disabled ? 'Enable' : 'Disable', 'ghost btn-sm', () => {
-    const action = disabled ? 'enable' : 'disable';
-    users.panel.run(
-      async () => {
-        const result = await apiFetch(accountStatusPath(account.id, action), { method: 'POST' });
-        account.status = result.status;
-        users.panel.report(
-          'Account ' + account.display_name + ' ' + (disabled ? 'enabled.' : 'disabled.'),
-          'ok'
-        );
-      },
-      drawUsers
-    );
-  });
-
+  const toggle = button(disabled ? 'Enable' : 'Disable', 'ghost btn-sm', () =>
+    setAccountEnabled(account, disabled, users.panel)
+  );
   toggle.title = disabled ? 'Let this user’s keys authenticate again' : 'Block this user’s keys';
 
-  const details = button('Details', 'ghost btn-sm', () => showUserDetail(account.id));
-  const keys = button('Keys', 'ghost btn-sm', () => showAccountKeys(account));
+  const details = button('Details', 'ghost btn-sm', () => openUserDrawer(account.id));
+  const remove = button('Delete', 'ghost btn-sm danger', () => deleteAccount(account, users.panel));
 
-  const remove = button('Delete', 'ghost btn-sm danger', async () => {
-    const name = account.display_name || shortId(account.id);
-    const confirmed = await confirmAction({
-      title: 'Delete ' + name + '?',
-      message:
-        'Its API keys stop working and its sessions are removed. This cannot be undone. ' +
-        'To block it without losing anything, use Disable instead.',
-      confirmLabel: 'Delete user',
-    });
-    if (!confirmed) {
-      return;
-    }
-    users.panel.run(
-      async () => {
-        await apiFetch(ACCOUNTS_PATH + '/' + encodeURIComponent(account.id), { method: 'DELETE' });
-        users.accounts = users.accounts.filter((candidate) => candidate.id !== account.id);
-        users.panel.report('Account ' + name + ' deleted.', 'ok');
-      },
-      drawUsers
-    );
-  });
-
-  cell.append(details, toggle, keys, remove);
+  cell.append(details, toggle, remove);
   return cell;
 }
 
 function drawUsers() {
+  if (!users.table) {
+    return;
+  }
   if (!users.accounts.length) {
     users.table.replaceChildren(
-      emptyState('No user accounts yet.', '+ Create the first user', openCreateUser)
+      users.loaded
+        ? emptyState('No user accounts yet.', '+ Create the first user', openCreateUser)
+        : el('p', 'note', 'Not loaded.')
     );
     return;
   }
@@ -3337,10 +4452,11 @@ function drawUsers() {
   }
   head.append(headRow);
 
+  const selected = typeof drawerState === 'object' && drawerState.kind === 'user' ? drawerState.id : null;
   const tbody = el('tbody');
   for (const account of pageOf(users.pager, users.accounts)) {
     const name = el('td');
-    name.append(el('span', null, account.display_name || '(unnamed)'));
+    name.append(userLink(account.id, account.display_name || '(unnamed)'));
     const id = el('span', 'cell-id', shortId(account.id));
     id.title = account.id;
     name.append(id);
@@ -3354,7 +4470,12 @@ function drawUsers() {
       )
     );
 
-    const tr = el('tr');
+    const tr = el('tr', 'is-clickable' + (account.id === selected ? ' is-selected' : ''));
+    tr.addEventListener('click', (event) => {
+      if (!event.target.closest('button, a, input, select')) {
+        openUserDrawer(account.id);
+      }
+    });
     tr.append(
       name,
       el('td', null, formatDate(account.created_at)),
@@ -3370,72 +4491,29 @@ function drawUsers() {
   );
 }
 
-async function showAccountKeys(account) {
-  users.panel.run(
-    () => apiFetch(accountKeysPath(account.id)),
-    (keys) => {
-      const show = (content) =>
-        openModal({
-          title: 'Keys for ' + (account.display_name || shortId(account.id)),
-          content,
-          cancelLabel: 'Close',
-          wide: true,
-        });
+const usersLoad = latestOnly();
 
-      if (!keys.length) {
-        show(el('p', 'note', 'This account has no keys.'));
-        return;
-      }
-
-      const wrap = el('div', 'table-wrap');
-      const pager = newPager(10);
-      const draw = () => {
-        const head = el('thead');
-        const headRow = el('tr');
-        for (const label of ['Prefix', 'Status', 'Created', 'Last used']) {
-          const th = el('th', null, label);
-          th.scope = 'col';
-          headRow.append(th);
-        }
-        head.append(headRow);
-
-        const tbody = el('tbody');
-        for (const key of pageOf(pager, keys)) {
-          const tr = el('tr');
-          const status = el('td');
-          status.append(
-            el('span', 'badge badge--' + (key.status === 'active' ? 'active' : 'suspended'), key.status)
-          );
-          tr.append(
-            el('td', null, key.prefix),
-            status,
-            el('td', null, formatDate(key.created_at)),
-            el('td', null, key.last_used_at ? formatDate(key.last_used_at) : 'Never')
-          );
-          tbody.append(tr);
-        }
-        wrap.replaceChildren(...withPager(tableOf(head, tbody), pagerBar(pager, keys.length, 'key', draw)));
-      };
-      draw();
-      show(wrap);
-    }
-  );
-}
-
-async function loadAccounts() {
+async function loadAccounts(quiet = false) {
   forgetAccountNames();
-  users.accounts = await apiFetch(ACCOUNTS_PATH);
-  users.panel.report(
-    users.accounts.length + ' account(s), ' +
-      users.accounts.reduce((total, account) => total + account.active_key_count, 0) +
-      ' active key(s).',
-    'ok'
-  );
-  drawUsers();
+  users.accounts = await usersLoad(() => apiFetch(ACCOUNTS_PATH));
+  users.loaded = true;
+  if (!quiet) {
+    users.panel.report(
+      users.accounts.length + ' account(s), ' +
+        users.accounts.reduce((total, account) => total + account.active_key_count, 0) +
+        ' active key(s). Click a user for their usage, keys, sessions and requests.',
+      'ok'
+    );
+  }
+  if (currentPage.id === 'users') {
+    drawUsers();
+    markUpdated();
+  }
 }
 
 function renderUsers(view) {
   users.accounts = [];
+  users.loaded = false;
   users.pager = newPager();
   users.panel = createStatus();
   users.table = el('div', 'table-wrap');
@@ -3446,16 +4524,23 @@ function renderUsers(view) {
     actions: [button('+ New user', 'primary', openCreateUser), refreshButton(() => loadUsers())],
     content: [users.table],
   });
+  registerPage({
+    refresh: () => loadUsers({ quiet: true }),
+    intervalMs: AUTO_REFRESH_MS * 2,
+    changes: ['account'],
+  });
   loadUsers();
 }
 
-async function loadUsers() {
-  users.panel.report('Loading accounts…', 'pending');
+async function loadUsers({ quiet = false } = {}) {
+  if (!quiet) {
+    users.panel.report('Loading accounts…', 'pending');
+  }
   try {
-    await loadAccounts();
+    await loadAccounts(quiet);
   } catch (err) {
-    if (!(err instanceof SignedOut)) {
-      users.panel.report(err.message, 'error');
+    if (!ignorable(err)) {
+      users.panel.report((quiet ? 'Refresh failed: ' : '') + err.message, 'error');
     }
   }
 }
@@ -3731,19 +4816,35 @@ function drawUsage() {
   );
 }
 
-async function loadUsage() {
-  usage.panel.report('Loading usage…', 'pending');
+const usageLoad = latestOnly();
+
+async function loadUsage({ quiet = false } = {}) {
+  if (!quiet) {
+    usage.panel.report('Loading usage…', 'pending');
+  }
   try {
-    const [data] = await Promise.all([
-      apiFetch(USAGE_PATH + '?days=' + encodeURIComponent(usage.days)),
-      loadAccountNames(),
-    ]);
+    const [data] = await usageLoad(() =>
+      Promise.all([
+        apiFetch(USAGE_PATH + '?days=' + encodeURIComponent(usage.days)),
+        loadAccountNames(),
+      ])
+    );
     usage.data = data;
     usage.panel.report('Token counts as reported by the providers.', 'ok');
     drawUsage();
+    markUpdated();
   } catch (err) {
-    if (!(err instanceof SignedOut)) {
-      usage.panel.report(err.message, 'error');
+    if (ignorable(err)) {
+      return;
+    }
+    usage.panel.report((quiet ? 'Refresh failed: ' : '') + err.message, 'error');
+    if (!quiet) {
+      /* The range changed and its numbers did not come: show none rather than
+         the previous range's under the new label. */
+      usage.data = null;
+      usage.summary.replaceChildren();
+      usage.table.replaceChildren(el('p', 'note', 'Usage for this range could not be loaded.'));
+      usage.daily.replaceChildren();
     }
   }
 }
@@ -3781,7 +4882,146 @@ function renderUsage(view) {
     tools: [filters],
     content: [usage.summary, usage.table, usage.daily],
   });
+  registerPage({ refresh: () => loadUsage({ quiet: true }), intervalMs: AUTO_REFRESH_MS * 4, changes: ['account'] });
   loadUsage();
+}
+
+/* Models: every name a client can put in "model", and what serves it. */
+
+const models = { panel: null, table: null, list: [], search: '', kind: '', status: '', pager: newPager() };
+
+const MODEL_KINDS = [
+  ['', 'All types'],
+  ['model', 'Models'],
+  ['group', 'Key groups'],
+  ['supermode', 'Supermode'],
+];
+const MODEL_STATUSES = [
+  ['', 'Any status'],
+  ['available', 'Available'],
+  ['waiting', 'Waiting (cooldown or quota)'],
+  ['paused', 'Paused (not listed to clients)'],
+];
+const MODEL_STATUS_BADGES = { available: ['active', 'Available'], waiting: ['cooldown', 'Waiting'], paused: ['suspended', 'Paused'] };
+const MODEL_KIND_LABELS = { model: 'Model', group: 'Key group', supermode: 'Supermode' };
+
+function drawModels(fullList = models.list) {
+  models.list = fullList;
+  const needle = models.search.trim().toLowerCase();
+  const list = fullList.filter(
+    (row) =>
+      (!models.kind || row.kind === models.kind) &&
+      (!models.status || row.status === models.status) &&
+      (!needle || [row.id, ...row.providers, ...row.pinned].some((field) => field.toLowerCase().includes(needle)))
+  );
+  models.table.replaceChildren(
+    dataTable(
+      [
+        { label: 'Model name', cell: (row) => clientModelString(row.id, 'Copy ' + row.id) },
+        { label: 'Type', cell: (row) => MODEL_KIND_LABELS[row.kind] || row.kind },
+        {
+          label: 'Status',
+          cell: (row) => {
+            const [tone, label] = MODEL_STATUS_BADGES[row.status] || ['suspended', row.status];
+            return el('span', 'badge badge--' + tone, label);
+          },
+        },
+        { label: 'Providers', cell: (row) => row.providers.map((p) => PROVIDER_NAMES[p] || p).join(', ') },
+        {
+          label: 'Active keys',
+          cell: (row) => (row.kind === 'supermode' ? null : row.keys_active + ' of ' + row.keys_total),
+        },
+        {
+          label: 'Pin one provider',
+          cell: (row) => {
+            if (!row.pinned.length) {
+              return null;
+            }
+            const box = el('span', 'model-pins');
+            row.pinned.forEach((name) => box.append(clientModelString(name, 'Copy ' + name)));
+            return box;
+          },
+        },
+      ],
+      list,
+      fullList.length
+        ? 'No model matches these filters.'
+        : 'No model is served yet. Add a pool key with models on the Keys page.',
+      null,
+      { pager: models.pager, noun: 'model', redraw: () => drawModels() }
+    )
+  );
+}
+
+async function loadModels({ quiet = false } = {}) {
+  if (!quiet) {
+    models.panel.report('Loading models…', 'pending');
+  }
+  try {
+    const body = await apiFetch('/v1/operator/pool/models');
+    const listed = body.data.filter((row) => row.listed).length;
+    models.panel.report(body.data.length + ' name(s), ' + listed + ' listed to clients by GET /v1/models.', 'ok');
+    drawModels(body.data);
+    markUpdated();
+  } catch (err) {
+    if (ignorable(err)) {
+      return;
+    }
+    models.panel.report((quiet ? 'Refresh failed: ' : '') + err.message, 'error');
+  }
+}
+
+function renderModels(view) {
+  models.panel = createStatus();
+  models.table = el('div', 'table-wrap');
+
+  const search = el('input');
+  search.type = 'search';
+  search.placeholder = 'model or provider…';
+  search.value = models.search;
+  search.addEventListener('input', () => {
+    models.search = search.value;
+    models.pager.page = 1;
+    drawModels();
+  });
+  const kind = pairSelect(MODEL_KINDS, models.kind);
+  kind.addEventListener('change', () => {
+    models.kind = kind.value;
+    models.pager.page = 1;
+    drawModels();
+  });
+  const status = pairSelect(MODEL_STATUSES, models.status);
+  status.addEventListener('change', () => {
+    models.status = status.value;
+    models.pager.page = 1;
+    drawModels();
+  });
+
+  /* The endpoint users point an OpenAI client at; the same names are served there. */
+  const base = window.location.origin + '/v1';
+  const endpoint = el('p', 'note');
+  endpoint.append(
+    'Clients use base URL ',
+    clientModelString(base, 'Copy ' + base),
+    ' and list these names with ',
+    el('code', null, 'GET ' + base + '/models'),
+    '.'
+  );
+
+  mountPage(view, {
+    title: 'Models',
+    description: 'Every model name a client can call through this gateway.',
+    status: models.panel,
+    actions: [refreshButton(() => loadModels())],
+    tools: [labelled('Search', search), labelled('Type', kind), labelled('Status', status)],
+    content: [endpoint, models.table],
+  });
+  registerPage({
+    refresh: () => loadModels({ quiet: true }),
+    intervalMs: AUTO_REFRESH_MS,
+    changes: ['pool_key', 'pool_model', 'pool_group', 'pool.'],
+  });
+  loadModels();
 }
 
 /* Sessions */
@@ -3818,23 +5058,36 @@ function drawSessions(fullList = sessions.list) {
   );
 }
 
-async function loadSessions() {
+const sessionsLoad = latestOnly();
+
+async function loadSessions({ quiet = false } = {}) {
   if (!sessions.accountId) {
+    /* Drop any load still on its way for the user that was chosen before. */
+    sessionsLoad(() => Promise.resolve(null)).catch(() => null);
+    sessions.list = [];
     sessions.table.replaceChildren(emptyState('Choose a user above to see their sessions.'));
     sessions.panel.report('', 'ok');
     return;
   }
-  sessions.panel.report('Loading sessions…', 'pending');
+  if (!quiet) {
+    sessions.panel.report('Loading sessions…', 'pending');
+  }
   try {
-    const body = await apiFetch(accountSessionsPath(sessions.accountId));
+    const body = await sessionsLoad(() => apiFetch(accountSessionsPath(sessions.accountId)));
     sessions.panel.report(
       body.data.length + ' live session(s). Conversation content is not shown here.',
       'ok'
     );
     drawSessions(body.data);
+    markUpdated();
   } catch (err) {
-    if (!(err instanceof SignedOut)) {
-      sessions.panel.report(err.message, 'error');
+    if (ignorable(err)) {
+      return;
+    }
+    sessions.panel.report((quiet ? 'Refresh failed: ' : '') + err.message, 'error');
+    if (!quiet) {
+      sessions.list = [];
+      sessions.table.replaceChildren(el('p', 'note', 'This user’s sessions could not be loaded.'));
     }
   }
 }
@@ -3851,6 +5104,7 @@ function renderSessions(view) {
     tools: [sessions.picker],
     content: [sessions.table],
   });
+  registerPage({ refresh: () => loadSessions({ quiet: true }), intervalMs: AUTO_REFRESH_MS, changes: ['account'] });
 
   sessions.panel.run(
     async () => loadAccountNames(),
@@ -3867,6 +5121,11 @@ function renderSessions(view) {
         sessions.pager.page = 1;
         loadSessions();
       });
+      const details = button('User details', 'ghost', () => {
+        if (sessions.accountId) {
+          openUserDrawer(sessions.accountId);
+        }
+      });
       const search = el('input');
       search.type = 'search';
       search.placeholder = 'session id or model…';
@@ -3876,7 +5135,7 @@ function renderSessions(view) {
         sessions.pager.page = 1;
         drawSessions();
       });
-      sessions.picker.replaceChildren(labelled('User', select), labelled('Search', search));
+      sessions.picker.replaceChildren(labelled('User', select), labelled('Search', search), details);
       return loadSessions();
     }
   );
@@ -4029,9 +5288,10 @@ function drawRequests(fullList = requests.list) {
     dataTable(
       [
         { label: 'Time', cell: (row) => formatDate(row.timestamp) },
-        { label: 'User', cell: (row) => idCell(accountLabel(row.account_id), row.account_id) },
+        { label: 'User', cell: (row) => userLink(row.account_id, accountLabel(row.account_id)) },
         { label: 'Session', cell: (row) => (row.session_id ? idCell(shortId(row.session_id), row.session_id) : null) },
         { label: 'Provider', cell: (row) => (row.provider ? providerName(row.provider) : null) },
+        { label: 'Key', cell: (row) => (row.key_id ? keyLink(row.key_id, keyLabelById(row.key_id)) : null) },
         { label: 'Model', cell: (row) => row.model },
         { label: 'Outcome', cell: (row) => outcomeBadge(row.outcome) },
         { label: 'Status', cell: (row) => String(row.status_code) },
@@ -4051,23 +5311,36 @@ function drawRequests(fullList = requests.list) {
   );
 }
 
-async function loadRequests() {
-  requests.panel.report('Loading requests…', 'pending');
+const requestsLoad = latestOnly();
+
+async function loadRequests({ quiet = false } = {}) {
+  if (!quiet) {
+    requests.panel.report('Loading requests…', 'pending');
+  }
   try {
     const query =
       '?limit=' +
       encodeURIComponent(requests.limit) +
       (requests.accountId ? '&account_id=' + encodeURIComponent(requests.accountId) : '');
-    const [body] = await Promise.all([apiFetch(REQUESTS_PATH + query), loadAccountNames()]);
+    const [body] = await requestsLoad(() =>
+      Promise.all([apiFetch(REQUESTS_PATH + query), loadAccountNames(), ensureKeyNames()])
+    );
     requests.panel.report(
       body.data.length + ' request(s). Metadata only; the list is capped and older entries drop off.',
       'ok'
     );
     requests.list = body.data;
     drawRequests(body.data);
+    markUpdated();
   } catch (err) {
-    if (!(err instanceof SignedOut)) {
-      requests.panel.report(err.message, 'error');
+    if (ignorable(err)) {
+      return;
+    }
+    requests.panel.report((quiet ? 'Refresh failed: ' : '') + err.message, 'error');
+    if (!quiet) {
+      /* A new filter that failed must not leave the old filter's rows under it. */
+      requests.list = [];
+      requests.table.replaceChildren(el('p', 'note', 'The requests could not be loaded.'));
     }
   }
 }
@@ -4106,6 +5379,7 @@ function renderRequests(view) {
     tools: [requests.picker],
     content: [requests.table],
   });
+  registerPage({ refresh: () => loadRequests({ quiet: true }), intervalMs: AUTO_REFRESH_MS, changes: ['account'] });
 
   requests.panel.run(
     async () => loadAccountNames(),
@@ -4208,20 +5482,32 @@ const configuration = {
   values: {},
   records: [],
   providerBox: null,
+  strategyBox: null,
+  /* Each field's label, to hide the ones this gateway does not report. */
+  wrappers: {},
   panel: null,
   form: null,
   save: null,
 };
 
 function configControl(field) {
+  if (field.type === 'choice') {
+    const select = el('select');
+    select.name = field.name;
+    select.id = 'config-' + field.name;
+    for (const value of field.options) {
+      select.append(new Option(STRATEGY_LABELS[value] || value, value));
+    }
+    return select;
+  }
   if (field.type === 'select') {
     const select = el('select');
     select.name = field.name;
     select.id = 'config-' + field.name;
     return select;
   }
-  if (field.type === 'provider-map') {
-    /* Holds the {provider: model} map as JSON; the per-provider selects write to it. */
+  if (field.type === 'provider-map' || field.type === 'strategy-map') {
+    /* Holds the map as JSON; the selects drawn beside it write to it. */
     const hidden = el('input');
     hidden.type = 'hidden';
     hidden.name = field.name;
@@ -4268,9 +5554,13 @@ function sortedMap(map) {
 function readConfigForm(form, baseline = {}) {
   const patch = {};
   for (const field of CONFIG_FIELDS) {
+    /* A setting this gateway did not report is hidden, and never sent. */
+    if (baseline[field.name] === undefined) {
+      continue;
+    }
     const control = form.elements.namedItem(field.name);
     let value;
-    if (field.type === 'provider-map') {
+    if (field.type === 'provider-map' || field.type === 'strategy-map') {
       if (control.value.trim() === '') {
         continue;
       }
@@ -4375,13 +5665,82 @@ function drawProviderMasters(form) {
   );
 }
 
+/* Per-model strategy overrides: one row per model, a model picked from the ones
+   the pool serves (or kept as typed if no key serves it any more). */
+function drawStrategyMap(form) {
+  const hidden = form.elements.namedItem('model_routing_strategies');
+  const box = configuration.strategyBox;
+  if (!hidden || !box) {
+    return;
+  }
+  let current = {};
+  try {
+    current = JSON.parse(hidden.value || '{}');
+  } catch (err) {
+    current = {};
+  }
+  const write = (next) => {
+    hidden.value = JSON.stringify(sortedMap(next));
+    currentPage.dirty = true;
+    syncConfigSave();
+  };
+  const models = masterOptions().all;
+  const rows = Object.keys(current).sort().map((model) => {
+    const row = el('div', 'strategy-row');
+    const modelSelect = el('select');
+    fillSelect(modelSelect, models, model, 'Choose a model…');
+    modelSelect.setAttribute('aria-label', 'Model');
+    const strategy = pairSelect(ROUTING_STRATEGIES.map((id) => [id, STRATEGY_LABELS[id]]), current[model]);
+    strategy.setAttribute('aria-label', 'Strategy for ' + model);
+    modelSelect.addEventListener('change', () => {
+      const next = { ...current };
+      delete next[model];
+      if (modelSelect.value) {
+        next[modelSelect.value] = strategy.value;
+      }
+      write(next);
+      drawStrategyMap(form);
+    });
+    strategy.addEventListener('change', () => write({ ...current, [model]: strategy.value }));
+    const remove = button('', 'icon-button', () => {
+      const next = { ...current };
+      delete next[model];
+      write(next);
+      drawStrategyMap(form);
+    });
+    remove.append(uiIcon('close', 14));
+    remove.setAttribute('aria-label', 'Remove the override for ' + model);
+    row.append(modelSelect, strategy, remove);
+    return row;
+  });
+  const unused = models.filter((model) => !(model in current));
+  const add = button('+ Add a model', 'ghost btn-sm', () => {
+    write({ ...current, [unused[0]]: 'round_robin' });
+    drawStrategyMap(form);
+  });
+  add.disabled = !unused.length;
+  box.replaceChildren(
+    ...(rows.length ? rows : [el('p', 'note', 'No model has its own strategy.')]),
+    add
+  );
+}
+
 function fillConfigForm(form, values) {
   for (const field of CONFIG_FIELDS) {
     const control = form.elements[field.name];
     const value = values[field.name];
+    const wrapper = configuration.wrappers[field.name];
+    if (wrapper) {
+      wrapper.hidden = value === undefined;
+    }
     if (field.type === 'provider-map') {
       control.value = JSON.stringify(sortedMap(value || {}));
       drawProviderMasters(form);
+    } else if (field.type === 'strategy-map') {
+      control.value = JSON.stringify(sortedMap(value || {}));
+      drawStrategyMap(form);
+    } else if (field.type === 'choice') {
+      control.value = value || field.options[0];
     } else if (field.type === 'select') {
       drawMasterSelect(control, value);
     } else if (field.type === 'checkbox') {
@@ -4406,17 +5765,28 @@ function buildConfigForm(save) {
   form.noValidate = true;
 
   const grid = el('div', 'form-grid');
+  configuration.wrappers = {};
   for (const field of CONFIG_FIELDS) {
-    if (field.type === 'provider-map') {
+    if (field.heading) {
+      grid.append(el('h4', 'form-section', field.heading));
+    }
+    if (field.type === 'provider-map' || field.type === 'strategy-map') {
       const group = el('div', 'field master-map');
-      configuration.providerBox = el('div', 'form-grid');
-      group.append(el('span', null, field.label), configControl(field), configuration.providerBox);
+      const box = el('div', field.type === 'provider-map' ? 'form-grid' : 'stack strategy-map');
+      if (field.type === 'provider-map') {
+        configuration.providerBox = box;
+      } else {
+        configuration.strategyBox = box;
+      }
+      group.append(el('span', null, field.label), configControl(field), box);
       group.append(el('span', 'field-hint', field.hint));
+      configuration.wrappers[field.name] = group;
       grid.append(group);
       continue;
     }
     const wrapper = labelled(field.label, configControl(field));
     wrapper.append(el('span', 'field-hint', field.hint));
+    configuration.wrappers[field.name] = wrapper;
     grid.append(wrapper);
   }
 
@@ -4471,22 +5841,30 @@ function buildConfigForm(save) {
   return form;
 }
 
-async function loadConfiguration() {
-  configuration.panel.report('Loading configuration…', 'pending');
+async function loadConfiguration({ quiet = false } = {}) {
+  if (!quiet) {
+    configuration.panel.report('Loading configuration…', 'pending');
+  }
   try {
-    configuration.values = await apiFetch(CONFIG_PATH);
-    try {
-      configuration.records = await apiFetch(POOL_KEYS_PATH);
-    } catch (err) {
-      if (err instanceof SignedOut) {
-        throw err;
-      }
-      configuration.records = [];
-    }
+    const [values, records] = await Promise.all([
+      apiFetch(CONFIG_PATH),
+      apiFetch(POOL_KEYS_PATH).catch((err) => {
+        if (err instanceof SignedOut) {
+          throw err;
+        }
+        return [];
+      }),
+    ]);
+    configuration.values = values;
+    configuration.records = records;
     fillConfigForm(configuration.form, configuration.values);
-    configuration.panel.report('Changes apply from the next request.', 'ok');
+    currentPage.dirty = false;
+    if (!quiet) {
+      configuration.panel.report('Changes apply from the next request.', 'ok');
+    }
+    markUpdated();
   } catch (err) {
-    if (!(err instanceof SignedOut)) {
+    if (!ignorable(err)) {
       configuration.panel.report(err.message, 'error');
     }
   }
@@ -4509,6 +5887,9 @@ function renderConfiguration(view) {
     actions: [configuration.save, refreshButton(() => loadConfiguration(), 'Reload')],
     content: [configuration.form],
   });
+  /* No timer for a form; another operator's saved change reloads it, but never
+     over edits not saved yet. */
+  registerPage({ refresh: () => loadConfiguration({ quiet: true }), changes: ['config'] });
   loadConfiguration();
 }
 
